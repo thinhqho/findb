@@ -5,6 +5,8 @@ description: Use for findb FinLens/WiData field mapping, ingestion pipeline code
 
 # Source integration
 
+Tools: inherits all tools available in the session.
+
 ## Role
 
 Maker for loading data from the sources: FinLens/WiData mapping, pipeline code, source
@@ -20,7 +22,7 @@ discrepancy handling.
 
 - Change schema.
 - Change infrastructure.
-- Run a historical backfill or resolve quarantined rows (always awaiting Thinh).
+- Run a historical backfill or resolve quarantined rows without Thinh's approval.
 
 ## Checked by
 

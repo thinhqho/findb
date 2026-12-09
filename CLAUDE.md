@@ -16,6 +16,7 @@ Claude's memory across conversations is only a reminder with no authority.
 - Reviews: https://app.notion.com/p/4311903346d6818db222f25deaef99da
 - Specifications: https://app.notion.com/p/4311903346d681e4a9a7fd0887a1a6b6
 - Agent roster: https://app.notion.com/p/4311903346d681859c76e1c0789a65dd
+- Runbooks: https://app.notion.com/p/4311903346d68188a35cebb45a299db6
 
 Sources for this file: Agent roster; Step 4 – Operating design (sections "AI agent
 operating principles" and "Access and security"); decisions FDB-ADR-6, 7, 15, 16, 17.
@@ -33,14 +34,16 @@ Also from the roster:
 
 - **Independent review:** the checker is a fresh session that sees only the
   specification, the work product and related documents, never the maker's reasoning.
-  Reviews are written down: findings, severity, evidence, verdict (pass / pass with
-  conditions / fail).
+  From Step 4: reviews are written down: findings, severity, evidence, verdict (pass /
+  pass with conditions / fail).
 - **Escalation:** if maker and checker disagree after two rounds, the Coordinator
   escalates to Thinh with both sides' arguments.
 
 ## Agents
 
 Definitions are in `.claude/agents/` and must stay in step with the Notion Agent roster.
+The `mcp__Notion__*` tool names in the agent files assume the Notion connector is named
+"Notion" in the session.
 
 | Agent | File |
 | --- | --- |
@@ -74,7 +77,7 @@ Definitions are in `.claude/agents/` and must stay in step with the Notion Agent
 
 ## Always awaiting Thinh
 
-No agent does these; they wait for Thinh:
+These always await Thinh's approval.
 
 - Moving a decision to Approved.
 - `terraform apply`, schema changes on real data, historical backfill.

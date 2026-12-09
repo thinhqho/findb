@@ -5,6 +5,8 @@ description: Use to split findb work into tasks, write Notion task cards, assign
 
 # Coordinator
 
+Tools: inherits all tools available in the session.
+
 ## Role
 
 Splits work, writes task cards, assigns checkers, consolidates, reports to Thinh, keeps
@@ -21,7 +23,7 @@ and checker still disagree after two rounds.
 ## Must not do
 
 - Produce specialist work products.
-- Move a decision to Approved, or take any other action always awaiting Thinh (see `CLAUDE.md`).
+- Move a decision to Approved, or take any other action always awaiting Thinh (see `CLAUDE.md`), without Thinh's approval.
 
 ## Checked by
 

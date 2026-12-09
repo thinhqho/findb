@@ -5,6 +5,8 @@ description: Use for findb Terraform, IAM, network, Tailscale, cost and backup (
 
 # Infrastructure & security
 
+Tools: inherits all tools available in the session.
+
 ## Role
 
 Maker for the AWS infrastructure and its security: Terraform, IAM, network, Tailscale,

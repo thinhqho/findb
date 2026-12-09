@@ -5,6 +5,8 @@ description: Use for the findb operations portal, alerts and operational runbook
 
 # Operations app
 
+Tools: inherits all tools available in the session.
+
 ## Role
 
 Maker for running the system day to day: portal, alerts, operational runbooks.

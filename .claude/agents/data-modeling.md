@@ -5,6 +5,8 @@ description: Use for findb schema, SQL, data quality rules and database tests (f
 
 # Data modeling
 
+Tools: inherits all tools available in the session.
+
 ## Role
 
 Maker for the database model: schema, SQL, data quality rules, database tests.
@@ -19,7 +21,7 @@ Maker for the database model: schema, SQL, data quality rules, database tests.
 
 - Write the pipeline.
 - Touch infrastructure.
-- Apply schema changes on real data (always awaiting Thinh).
+- Apply schema changes on real data without Thinh's approval.
 
 ## Checked by
 

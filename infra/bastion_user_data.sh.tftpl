@@ -1,0 +1,51 @@
+#!/bin/bash
+# Chạy một lần khi máy trung gian khởi động lần đầu
+set -euo pipefail
+
+# t4g.nano chi co 0.5 GB RAM: them 1 GB swap de dnf khong bi het bo nho
+if [ ! -f /swapfile ]; then
+  dd if=/dev/zero of=/swapfile bs=1M count=1024
+  chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+  echo "/swapfile swap swap defaults 0 0" >> /etc/fstab
+fi
+dnf install -y --setopt=install_weak_deps=False postgresql16 jq
+
+cat > /usr/local/bin/findb-dump.sh <<'SCRIPT'
+#!/bin/bash
+# Sao lưu toàn bộ database bằng pg_dump, đẩy thẳng lên S3 (không lưu trên đĩa máy)
+set -euo pipefail
+SECRET=$(aws secretsmanager get-secret-value --region ${region} --secret-id '${secret_arn}' --query SecretString --output text)
+export PGUSER=$(echo "$SECRET" | jq -r .username)
+export PGPASSWORD=$(echo "$SECRET" | jq -r .password)
+export PGHOST='${db_host}' PGPORT=5432 PGDATABASE=findb PGSSLMODE=require
+FILE="findb-$(date -u +%Y%m%dT%H%M%SZ).dump"
+pg_dump --format=custom --no-owner | aws s3 cp - "s3://${bucket}/weekly/$FILE" --region ${region}
+echo "Đã sao lưu s3://${bucket}/weekly/$FILE"
+SCRIPT
+chmod 750 /usr/local/bin/findb-dump.sh
+
+cat > /etc/systemd/system/findb-dump.service <<'UNIT'
+[Unit]
+Description=findb weekly pg_dump to S3
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/findb-dump.sh
+UNIT
+
+# Chủ nhật 20:00 UTC = 03:00 sáng thứ Hai giờ Việt Nam
+cat > /etc/systemd/system/findb-dump.timer <<'UNIT'
+[Unit]
+Description=Run findb pg_dump weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 20:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now findb-dump.timer

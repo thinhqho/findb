@@ -1,0 +1,14 @@
+# Sao chép file này thành terraform.tfvars rồi sửa
+alert_email = "ban@example.com"
+
+# Đánh dấu tài nguyên (tiền tố tên và nhãn). Chỉ đổi project trước khi có dữ liệu.
+project     = "findb"
+owner       = "Thinh"
+environment = "prod"
+
+# Đặt true khoảng 24 giờ sau lần apply đầu tiên (xem README, mục Đánh dấu tài nguyên)
+activate_cost_allocation_tag = false
+
+# Các giá trị dưới đây đã có mặc định, chỉ bỏ dấu # khi muốn đổi
+# db_instance_class  = "db.t4g.medium"
+# monthly_budget_usd = 250

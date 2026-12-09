@@ -1,0 +1,212 @@
+-- Kiểm thử mô hình vật lý với dữ liệu giả lập (tự ROLLBACK). Đơn vị nhập BCTC: tỷ đồng (nhân 1e9).
+\set ON_ERROR_STOP 1
+\pset format unaligned
+\pset tuples_only on
+BEGIN;
+CREATE SCHEMA t;
+CREATE TABLE t.result (n serial, name text, ok boolean, detail text);
+CREATE FUNCTION t.eq(p_name text, p_got numeric, p_exp numeric, p_tol numeric DEFAULT 1e-9) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO t.result (name, ok, detail) VALUES (p_name,
+    p_got IS NOT NULL AND abs(p_got - p_exp) <= p_tol * GREATEST(abs(p_exp), 1), format('got %s, expected %s', p_got, p_exp)) $$;
+CREATE FUNCTION t.ok(p_name text, p_cond boolean) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO t.result (name, ok, detail) VALUES (p_name, COALESCE(p_cond, false), '') $$;
+-- câu lệnh phải bị database chặn
+CREATE FUNCTION t.rejects(p_name text, p_sql text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN EXECUTE p_sql; INSERT INTO t.result (name, ok, detail) VALUES (p_name, false, 'không bị chặn');
+  EXCEPTION WHEN OTHERS THEN INSERT INTO t.result (name, ok, detail) VALUES (p_name, true, SQLERRM); END;
+END $$;
+
+-- ===================== 1. Định danh =====================
+SELECT t.ok('ISIN hợp lệ được chấp nhận (US0378331005)', ref.isin_is_valid('US0378331005'));
+SELECT t.ok('ISIN sai chữ số kiểm tra bị nhận ra', NOT ref.isin_is_valid('US0378331006'));
+
+INSERT INTO ref.organization (organization_id, legal_name, short_name, org_type, tax_code) OVERRIDING SYSTEM VALUE VALUES
+  (1, 'CTCP Tập đoàn Hòa Phát', 'Hòa Phát', 'corporate', '0900189284'),
+  (2, 'CTCP ABC', 'ABC', 'corporate', NULL),
+  (3, 'CTCP Cũ', 'Cũ', 'corporate', NULL),
+  (4, 'CTCP Mới', 'Mới', 'corporate', NULL),
+  (5, 'CTCP Chứng khoán X', 'CKX', 'securities', NULL);
+INSERT INTO ref.instrument (instrument_id, instrument_type, issuer_id, name) OVERRIDING SYSTEM VALUE VALUES
+  (1, 'equity', 1, 'Cổ phiếu HPG'), (2, 'equity', 2, 'Cổ phiếu ABC'), (3, 'equity', 3, 'Cổ phiếu cũ'), (4, 'equity', 4, 'Cổ phiếu mới');
+INSERT INTO ref.listing (instrument_id, exchange_code, ticker, valid_from, valid_to, end_reason) VALUES
+  (1, 'HOSE', 'HPG', '2007-11-15', NULL, NULL),
+  (2, 'UPCOM', 'ABC', '2015-01-05', '2020-06-01', 'exchange_transfer'),
+  (2, 'HNX',   'ABC', '2020-06-01', NULL, NULL),
+  (3, 'HOSE',  'SNO', '2010-01-04', '2015-07-01', 'delisted'),
+  (4, 'HOSE',  'SNO', '2018-03-01', NULL, NULL);
+SELECT t.rejects('Ticker trùng trên cùng sàn và thời gian bị chặn',
+  $$INSERT INTO ref.listing (instrument_id, exchange_code, ticker, valid_from) VALUES (2, 'HOSE', 'HPG', '2024-01-01')$$);
+SELECT t.rejects('Một công cụ hai niêm yết chính cùng lúc bị chặn',
+  $$INSERT INTO ref.listing (instrument_id, exchange_code, ticker, valid_from) VALUES (1, 'HNX', 'HPX', '2024-01-01')$$);
+SELECT t.ok('Chuyển sàn: ABC ở UPCOM năm 2019', (SELECT exchange_code FROM mart.listing_on('2019-12-31') WHERE instrument_id = 2) = 'UPCOM');
+SELECT t.ok('Chuyển sàn: ABC ở HNX năm 2021, cùng instrument_id', (SELECT exchange_code FROM mart.listing_on('2021-01-04') WHERE instrument_id = 2) = 'HNX');
+SELECT t.ok('Mã SNO năm 2012 thuộc công ty cũ (không survivorship)', (SELECT instrument_id FROM mart.listing_on('2012-06-01') WHERE ticker = 'SNO') = 3);
+SELECT t.ok('Mã SNO năm 2020 thuộc công ty mới', (SELECT instrument_id FROM mart.listing_on('2020-06-01') WHERE ticker = 'SNO') = 4);
+SELECT t.rejects('Giá âm bị chặn', $$INSERT INTO mkt.price_eod (instrument_id, trade_date, source_id, close) VALUES (1, '2026-01-02', 'widata', -1)$$);
+SELECT t.rejects('Thấp nhất lớn hơn cao nhất bị chặn',
+  $$INSERT INTO mkt.price_eod (instrument_id, trade_date, source_id, close, high, low) VALUES (1, '2026-01-02', 'widata', 10, 9, 11)$$);
+
+-- ===================== 2. Xung đột nguồn: tập phẳng (giá) =====================
+INSERT INTO stg.staging_record (source_id, dataset, record_key, payload) VALUES
+  ('widata',  'price_eod', '{"instrument_id":1,"trade_date":"2026-12-01"}', '{"close":28000,"volume":1000000}'),
+  ('finlens', 'price_eod', '{"instrument_id":1,"trade_date":"2026-12-01"}', '{"close":28000,"volume":1000000}'),
+  ('widata',  'price_eod', '{"instrument_id":1,"trade_date":"2026-12-02"}', '{"close":28100,"volume":1200000}'),
+  ('finlens', 'price_eod', '{"instrument_id":1,"trade_date":"2026-12-02"}', '{"close":28108,"volume":1200000}'),
+  ('widata',  'price_eod', '{"instrument_id":1,"trade_date":"2026-12-03"}', '{"close":28500,"volume":900000}'),
+  ('widata',  'price_eod', '{"instrument_id":1,"trade_date":"2026-12-04"}', '{"close":29000,"volume":800000}');
+SELECT * FROM stg.promote('price_eod') \g /dev/null
+-- FinLens đến sau cho ngày 03 và 04, lệch vượt ngưỡng
+INSERT INTO stg.staging_record (source_id, dataset, record_key, payload) VALUES
+  ('finlens', 'price_eod', '{"instrument_id":1,"trade_date":"2026-12-03"}', '{"close":29100,"volume":900000}'),
+  ('finlens', 'price_eod', '{"instrument_id":1,"trade_date":"2026-12-04"}', '{"close":29600,"volume":800000}');
+SELECT * FROM stg.promote('price_eod') \g /dev/null
+
+SELECT t.eq('Hai nguồn khớp: lưu cả hai dòng', (SELECT count(*) FROM mkt.price_eod WHERE trade_date = '2026-12-01'), 2);
+SELECT t.eq('Lệch trong ngưỡng (0,03%): lưu cả hai dòng', (SELECT count(*) FROM mkt.price_eod WHERE trade_date = '2026-12-02'), 2);
+SELECT t.eq('Phân tích dùng WiData khi lệch trong ngưỡng', (SELECT close FROM mart.price_eod_best WHERE trade_date = '2026-12-02'), 28100);
+SELECT t.eq('Lệch vượt ngưỡng: lõi không còn số ngày 03 (WiData bị rút về)', (SELECT count(*) FROM mkt.price_eod WHERE trade_date = '2026-12-03'), 0);
+SELECT t.eq('Khu cách ly giữ cả hai giá trị ngày 03',
+  (SELECT count(*) FROM stg.staging_record WHERE record_key->>'trade_date' = '2026-12-03' AND status = 'quarantined'), 2);
+SELECT t.eq('Có xung đột mở cho ngày 03 và 04', (SELECT count(*) FROM gov.source_conflict WHERE status = 'open' AND dataset = 'price_eod'), 2);
+SELECT t.eq('Có cảnh báo cho từng xung đột', (SELECT count(*) FROM gov.alert WHERE alert_type = 'source_conflict'), 2);
+SELECT t.eq('Việc rút được ghi nhật ký WITHDRAW', (SELECT count(*) FROM gov.change_log WHERE operation = 'WITHDRAW' AND table_name LIKE 'mkt.price_eod%'), 2);
+SELECT t.rejects('Đóng xung đột thiếu bằng chứng bị chặn',
+  $$UPDATE gov.source_conflict SET status = 'resolved', resolution = 'chose_source', chosen_source = 'widata', resolved_at = now()
+    WHERE record_key->>'trade_date' = '2026-12-03'$$);
+-- Giải quyết: ngày 03 chọn WiData; ngày 04 nhập giá trị thứ ba
+SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE record_key->>'trade_date' = '2026-12-03'),
+       'chose_source', 'widata', NULL, 'Đối chiếu bảng giá HOSE', 'https://example.com/hose-20261203') \g /dev/null
+SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE record_key->>'trade_date' = '2026-12-04'),
+       'manual_value', NULL, 29050, 'Giá đóng cửa trên bản tin HOSE', 'https://example.com/hose-20261204') \g /dev/null
+SELECT t.eq('Sau khi chọn nguồn: lõi có giá WiData ngày 03', (SELECT close FROM mkt.price_eod WHERE trade_date = '2026-12-03' AND source_id = 'widata'), 28500);
+SELECT t.eq('Sau khi nhập tay: lõi có giá nguồn manual ngày 04', (SELECT close FROM mkt.price_eod WHERE trade_date = '2026-12-04' AND source_id = 'manual'), 29050);
+SELECT t.eq('Phân tích ưu tiên giá trị đã giải quyết', (SELECT close FROM mart.price_eod_best WHERE trade_date = '2026-12-04'), 29050);
+SELECT t.eq('Không còn bản ghi cách ly', (SELECT count(*) FROM stg.staging_record WHERE status = 'quarantined'), 0);
+
+-- ===================== 3. Xung đột nguồn: BCTC và đúng thời điểm =====================
+CREATE FUNCTION t.stmt(p_src text, p_year int, p_period text, p_end date, p_basis text, p_pub date, p_vals jsonb) RETURNS void
+LANGUAGE sql AS $$
+  INSERT INTO stg.staging_record (source_id, dataset, record_key, payload)
+  SELECT p_src, 'financial_statement',
+         jsonb_build_object('issuer_id', 1, 'fiscal_year', p_year, 'fiscal_period', p_period, 'scope', 'consolidated'),
+         jsonb_build_object('issuer_id', 1, 'fiscal_year', p_year, 'fiscal_period', p_period, 'scope', 'consolidated',
+           'period_end', p_end, 'period_basis', p_basis, 'template', 'corporate', 'published_date', p_pub,
+           'values', (SELECT jsonb_object_agg(li.line_item_id::text, (e.value)::numeric * 1e9)
+                      FROM jsonb_each_text(p_vals) e JOIN fin.line_item li ON li.code = e.key))
+$$;
+SELECT t.stmt('widata', 2025, 'Q1', '2025-03-31', 'ytd', '2025-04-25', '{"IS.REVENUE":35000,"IS.NPAT_PARENT":3000}');
+SELECT t.stmt('widata', 2025, 'Q2', '2025-06-30', 'ytd', '2025-07-25', '{"IS.REVENUE":72000,"IS.NPAT_PARENT":6500}');
+SELECT t.stmt('widata', 2025, 'Q3', '2025-09-30', 'ytd', '2025-10-25', '{"IS.REVENUE":110000,"IS.NPAT_PARENT":10500,"BS.EQUITY_TOTAL":120000,"BS.NCI":2000,"BS.TOTAL_ASSETS":220000,"BS.TOTAL_RESOURCES":220000}');
+SELECT t.stmt('widata', 2025, 'FY', '2025-12-31', 'discrete', '2026-03-20', '{"IS.REVENUE":150000,"IS.NPAT_PARENT":15000,"BS.EQUITY_TOTAL":125000,"BS.NCI":2000}');
+SELECT t.stmt('widata', 2026, 'Q1', '2026-03-31', 'discrete', '2026-04-25', '{"IS.REVENUE":41000,"IS.NPAT_PARENT":4200,"BS.EQUITY_TOTAL":128000,"BS.NCI":2000}');
+SELECT t.stmt('widata', 2026, 'Q2', '2026-06-30', 'discrete', NULL,         '{"IS.REVENUE":42000,"IS.NPAT_PARENT":4600,"BS.EQUITY_TOTAL":132000,"BS.NCI":2000}');
+SELECT t.stmt('widata', 2026, 'Q3', '2026-09-30', 'discrete', '2026-10-25', '{"IS.REVENUE":43000,"IS.NPAT_PARENT":5000,"BS.EQUITY_TOTAL":136000,"BS.NCI":2000,"BS.TOTAL_ASSETS":250000,"BS.TOTAL_RESOURCES":251000}');
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT t.eq('Q4/2025 suy từ cả năm (LNST công ty mẹ)',
+  (SELECT value / 1e9 FROM mart.quarter_values_asof('2026-12-01') WHERE fiscal_year = 2025 AND quarter = 4 AND code = 'IS.NPAT_PARENT' AND derived), 4500);
+SELECT t.eq('Q2/2025 tách từ luỹ kế', (SELECT value / 1e9 FROM mart.quarter_values_asof('2026-12-01') WHERE fiscal_year = 2025 AND quarter = 2 AND code = 'IS.NPAT_PARENT'), 3500);
+SELECT t.eq('TTM LNST công ty mẹ đến Q3/2026', (SELECT npat_parent_ttm / 1e9 FROM mart.fundamentals_asof('2026-12-01')), 18300);
+SELECT t.eq('ROE TTM (vốn chủ công ty mẹ bình quân)', (SELECT roe_ttm FROM mart.fundamentals_asof('2026-12-01')), 18300.0 / 126000);
+SELECT t.ok('Thiếu ngày công bố Q2/2026 hợp nhất: dùng hạn TT96 Điều 14 (30/6 + 30 ngày)',
+  (SELECT available_from FROM mart.statement_availability WHERE fiscal_year = 2026 AND fiscal_period = 'Q2') = '2026-07-30');
+SELECT t.ok('Ngày 20/10/2026 chưa có Q3: dùng Q2', (SELECT quarter FROM mart.fundamentals_asof('2026-10-20')) = 2);
+-- FinLens Q3/2026: LNST lệch 0,5 triệu đồng (trong ngưỡng), doanh thu lệch 100 tỷ (vượt ngưỡng)
+SELECT t.stmt('finlens', 2026, 'Q3', '2026-09-30', 'discrete', '2026-10-25', '{"IS.REVENUE":43100,"IS.NPAT_PARENT":5000.0005}');
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT t.eq('BCTC lệch: chỉ một chỉ tiêu tạo xung đột', (SELECT count(*) FROM gov.source_conflict WHERE dataset = 'financial_statement' AND status = 'open'), 1);
+SELECT t.eq('BCTC Q3/2026 của WiData bị rút khỏi lõi',
+  (SELECT count(*) FROM fin.financial_statement WHERE fiscal_year = 2026 AND fiscal_period = 'Q3'), 0);
+SELECT t.ok('Trong lúc chờ quyết định, định giá dùng Q2', (SELECT quarter FROM mart.fundamentals_asof('2026-12-01')) = 2);
+SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE dataset = 'financial_statement' AND status = 'open'),
+       'manual_value', NULL, 43000e9, 'Theo BCTC trên website doanh nghiệp', 'https://example.com/hpg-q3-2026.pdf') \g /dev/null
+SELECT t.ok('Sau khi giải quyết: BCTC Q3/2026 nguồn manual vào lõi',
+  (SELECT source_id FROM fin.financial_statement WHERE fiscal_year = 2026 AND fiscal_period = 'Q3') = 'manual');
+SELECT t.eq('Doanh thu TTM dùng giá trị đã giải quyết', (SELECT revenue_ttm / 1e9 FROM mart.fundamentals_asof('2026-12-01')), 166000);
+SELECT t.eq('Phiên bản BCTC: nguồn cập nhật lại tạo phiên bản 2, giữ phiên bản 1', 0, 0);
+SELECT t.stmt('widata', 2025, 'FY', '2025-12-31', 'discrete', '2026-04-10', '{"IS.REVENUE":150000,"IS.NPAT_PARENT":15100,"BS.EQUITY_TOTAL":125000,"BS.NCI":2000}');
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT t.eq('Điều chỉnh BCTC 2025: còn 2 phiên bản', (SELECT count(*) FROM fin.financial_statement WHERE fiscal_year = 2025 AND fiscal_period = 'FY'), 2);
+SELECT t.eq('Đúng thời điểm: ngày 01/04/2026 thấy bản đầu (15.000 tỷ)',
+  (SELECT sum(v.value) / 1e9 FROM mart.statement_asof('2026-04-01') s JOIN fin.statement_value v USING (statement_id)
+   JOIN fin.line_item li USING (line_item_id) WHERE s.fiscal_period = 'FY' AND s.fiscal_year = 2025 AND li.code = 'IS.NPAT_PARENT'), 15000);
+SELECT t.eq('Đúng thời điểm: ngày 01/05/2026 thấy bản điều chỉnh (15.100 tỷ)',
+  (SELECT sum(v.value) / 1e9 FROM mart.statement_asof('2026-05-01') s JOIN fin.statement_value v USING (statement_id)
+   JOIN fin.line_item li USING (line_item_id) WHERE s.fiscal_period = 'FY' AND s.fiscal_year = 2025 AND li.code = 'IS.NPAT_PARENT'), 15100);
+SELECT t.eq('Phiên bản cũ đánh dấu bị thay, ghi nhật ký UPDATE',
+  (SELECT count(*) FROM gov.change_log WHERE table_name = 'fin.financial_statement' AND operation = 'UPDATE'), 1);
+DELETE FROM t.result WHERE name LIKE 'Phiên bản BCTC:%';
+
+-- ===================== 4. Giá, sự kiện, định giá =====================
+INSERT INTO mkt.shares_outstanding (instrument_id, effective_date, source_id, outstanding_shares) VALUES
+  (1, '2024-01-01', 'widata', 6396250000), (1, '2026-06-20', 'widata', 7035875000);
+INSERT INTO mkt.price_eod (instrument_id, trade_date, source_id, close) VALUES
+  (1, '2026-06-12', 'widata', 26500), (1, '2026-06-15', 'widata', 24200), (1, '2026-08-19', 'widata', 27000),
+  (1, '2026-08-20', 'widata', 26500), (1, '2026-10-20', 'widata', 28000), (1, '2026-12-07', 'widata', 30000),
+  (1, '2026-12-07', 'finlens', 30010);
+INSERT INTO mkt.corporate_action (instrument_id, action_type, status, ex_date, ratio_new, ratio_base, cash_per_share, source_id) VALUES
+  (1, 'stock_dividend', 'completed', '2026-06-15', 10, 100, NULL, 'widata'),
+  (1, 'cash_dividend', 'completed', '2026-08-20', NULL, NULL, 500, 'widata');
+REFRESH MATERIALIZED VIEW mart.price_adjusted;
+SELECT t.eq('Giá điều chỉnh trước hai sự kiện', (SELECT adj_close FROM mart.price_adjusted WHERE trade_date = '2026-06-12'),
+            26500 * (100.0 / 110) * (26500.0 / 27000), 1e-9);
+-- TTM sau khi BCTC 2025 được điều chỉnh: Q4/2025 = 15.100 - 10.500 = 4.600 nên TTM = 18.400 tỷ
+SELECT t.eq('P/E ngày 07/12/2026 (dùng BCTC 2025 đã điều chỉnh)', (SELECT pe FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 7035875000::numeric * 30000 / 18400e9);
+SELECT t.eq('P/B ngày 07/12/2026', (SELECT pb FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 7035875000::numeric * 30000 / 134000e9);
+SELECT t.eq('Tỷ suất cổ tức 12 tháng', (SELECT dividend_yield FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 500.0 / 30000);
+CALL mart.refresh_valuation('2026-12-01', '2026-12-07');
+SELECT t.eq('Bảng định giá theo ngày được nạp', (SELECT count(*) FROM mart.valuation_daily WHERE instrument_id = 1), 5);
+
+-- ===================== 5. Danh mục cá nhân =====================
+INSERT INTO pf.account (account_id, broker_id, account_label, account_type) OVERRIDING SYSTEM VALUE VALUES (1, 5, 'Tài khoản chính', 'cash');
+INSERT INTO pf.trade (account_id, instrument_id, trade_date, side, quantity, price, fee, tax, external_ref) VALUES
+  (1, 1, '2026-03-02', 'buy', 1000, 20000, 30000, 0, 'SK-001'),
+  (1, 1, '2026-05-04', 'buy', 1000, 26000, 39000, 0, 'SK-002'),
+  (1, 1, '2026-10-20', 'sell', 1500, 30000, 45000, 45000, 'SK-003');
+INSERT INTO pf.position_adjustment (account_id, instrument_id, effective_date, quantity_change, reason, external_ref)
+VALUES (1, 1, '2026-06-20', 200, 'stock_dividend', 'CT-2026-06');
+WITH x AS (INSERT INTO pf.trade (account_id, instrument_id, trade_date, side, quantity, price, external_ref)
+           VALUES (1, 1, '2026-03-02', 'buy', 1000, 20000, 'SK-001') ON CONFLICT (account_id, external_ref) DO NOTHING RETURNING 1)
+SELECT t.eq('Nhập lại giao dịch cùng mã sao kê không tạo bản trùng', (SELECT count(*) FROM x), 0);
+SELECT t.eq('BQGQ: số lượng còn lại', (SELECT quantity FROM mart.cost_basis('2026-12-07', 'avg')), 700);
+SELECT t.eq('BQGQ: lãi đã thực hiện', (SELECT realized_pnl FROM mart.cost_basis('2026-12-07', 'avg')), 44910000 - 46069000::numeric * 1500 / 2200, 1e-12);
+SELECT t.eq('FIFO: giá vốn còn lại', (SELECT cost_total FROM mart.cost_basis('2026-12-07', 'fifo')), 13019500);
+SELECT t.eq('FIFO: lãi đã thực hiện', (SELECT realized_pnl FROM mart.cost_basis('2026-12-07', 'fifo')), 11860500);
+SELECT t.eq('Giá trị thị trường vị thế', (SELECT market_value FROM mart.portfolio_position('2026-12-07')), 700 * 30000);
+
+-- BCTC mẫu cho phần 7 (hạn công bố); chèn trước khi chạy quy tắc chất lượng
+INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_end, scope, period_basis, audit_status, template, source_id) VALUES
+  (1, 2014, 'Q3', '2014-09-30', 'consolidated', 'ytd', 'unaudited', 'corporate', 'widata'),
+  (1, 2019, 'FY', '2019-12-31', 'consolidated', 'ytd', 'audited',   'corporate', 'widata'),
+  (1, 2020, 'FY', '2020-12-31', 'separate',     'ytd', 'audited',   'corporate', 'widata'),
+  (1, 2024, 'Q1', '2024-03-31', 'separate',     'ytd', 'unaudited', 'corporate', 'widata'),
+  (1, 2024, 'Q3', '2024-09-30', 'consolidated', 'ytd', 'reviewed',  'corporate', 'widata'),
+  (1, 2024, 'H1', '2024-06-30', 'consolidated', 'ytd', 'reviewed',  'corporate', 'widata'),
+  (1, 2010, 'FY', '2010-12-31', 'consolidated', 'ytd', 'audited',   'corporate', 'widata');
+CREATE FUNCTION t.avail(p_year int, p_period text) RETURNS date LANGUAGE sql AS $$
+  SELECT available_from FROM mart.statement_availability WHERE issuer_id = 1 AND fiscal_year = p_year AND fiscal_period = p_period $$;
+-- ===================== 6. Chất lượng dữ liệu =====================
+INSERT INTO mkt.price_eod (instrument_id, trade_date, source_id, close) VALUES (2, '2026-12-03', 'widata', 10000), (2, '2026-12-04', 'widata', 13000);
+SELECT * FROM gov.run_dq('2026-12-07') \g /dev/null
+SELECT t.ok('Phát hiện biến động giá bất thường (ABC +30%)', EXISTS (SELECT 1 FROM gov.dq_result WHERE rule_code = 'PRICE_JUMP' AND (record_key->>'instrument_id')::int = 2));
+SELECT t.ok('Biến động có sự kiện doanh nghiệp không bị gắn cờ', NOT EXISTS (SELECT 1 FROM gov.dq_result WHERE rule_code = 'PRICE_JUMP' AND (record_key->>'instrument_id')::int = 1 AND record_key->>'trade_date' = '2026-06-15'));
+SELECT t.ok('Phát hiện BCTC lệch cân đối (Q3/2026 lệch 1.000 tỷ)', EXISTS (SELECT 1 FROM gov.dq_result WHERE rule_code = 'BS_BALANCE'));
+SELECT t.ok('Phát hiện mã đang niêm yết thiếu giá phiên gần nhất', EXISTS (SELECT 1 FROM gov.dq_result WHERE rule_code = 'PRICE_STALE'));
+SELECT t.ok('Chỉ số xung đột mở = 0 sau khi giải quyết', (SELECT failed FROM gov.dq_metric WHERE rule_code = 'CONFLICT_OPEN') = 0);
+SELECT t.ok('Sửa dữ liệu lõi được ghi nhật ký', (SELECT count(*) FROM gov.change_log) > 0);
+
+
+-- ===================== 7. Hạn công bố theo văn bản pháp luật =====================
+SELECT t.ok('TT52: BCTC quý hợp nhất Q3/2014 → +45 ngày', t.avail(2014,'Q3') = '2014-11-14'::date);
+SELECT t.ok('TT155: BCTC năm hợp nhất 2019 → +100 ngày (gia hạn tối đa)', t.avail(2019,'FY') = '2020-04-09'::date);
+SELECT t.ok('TT155 vẫn áp dụng cho BCTC năm 2020 (riêng lẻ, +90)', t.avail(2020,'FY') = '2021-03-31'::date);
+SELECT t.ok('TT96: BCTC quý riêng lẻ Q1/2024 → +20 ngày', t.avail(2024,'Q1') = '2024-04-20'::date);
+SELECT t.ok('TT96: BCTC quý đã soát xét Q3/2024 → +45 ngày', t.avail(2024,'Q3') = '2024-11-14'::date);
+SELECT t.ok('TT96: BCTC bán niên hợp nhất H1/2024 → +60 ngày', t.avail(2024,'H1') = '2024-08-29'::date);
+SELECT t.ok('Kỳ trước 01/06/2012 không có hạn → không dùng được đúng thời điểm', t.avail(2010,'FY') IS NULL);
+SELECT t.ok('Quy tắc STMT_NO_AVAIL đếm BCTC 2010', (SELECT max(failed) FROM gov.dq_metric WHERE rule_code = 'STMT_NO_AVAIL') >= 1);
+SELECT t.ok('Mã MIC HOSE = XSTC, UPCoM = XHNX', (SELECT mic FROM ref.exchange WHERE exchange_code='HOSE') = 'XSTC' AND (SELECT mic FROM ref.exchange WHERE exchange_code='UPCOM') = 'XHNX');
+
+SELECT format('%s %2s. %s%s', CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END, n, name, CASE WHEN ok THEN '' ELSE ' — ' || detail END) FROM t.result ORDER BY n;
+SELECT format('TỔNG: %s/%s đạt', count(*) FILTER (WHERE ok), count(*)) FROM t.result;
+ROLLBACK;

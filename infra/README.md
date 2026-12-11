@@ -8,7 +8,7 @@ Mã Terraform trong thư mục này tạo toàn bộ hạ tầng ở vùng Singa
 | --- | --- |
 | Mạng riêng (VPC) | 1 subnet công khai cho máy trung gian, 2 subnet riêng cho database (không ra internet) |
 | Database | RDS PostgreSQL 16, `db.t4g.medium`, gp3 100 GB tự mở rộng tới 500 GB, mã hoá, bắt buộc TLS, sao lưu 14 ngày, bật chống xoá nhầm |
-| Máy trung gian | EC2 `t4g.nano`, không mở cổng vào nào; laptop kết nối qua AWS Session Manager. Chạy `pg_dump` lên S3 mỗi sáng thứ Hai (03:00 giờ VN) |
+| Máy trung gian | EC2 `t4g.small`, không mở cổng vào nào. Đường vào chính: Tailscale (subnet router, chỉ quảng bá subnet database và DNS của VPC); dự phòng: AWS Session Manager. Chạy `pg_dump` lên S3 mỗi sáng thứ Hai (03:00 giờ VN) |
 | Lưu trữ S3 | `findb-raw-<mã tài khoản>`: dữ liệu thô, giữ vĩnh viễn, sau 90 ngày chuyển sang lớp rẻ hơn. `findb-backup-<mã tài khoản>`: bản `pg_dump`, giữ khoảng một năm |
 | Mật khẩu | Tài khoản quản trị do AWS tự tạo và xoay vòng; 3 tài khoản `findb_loader`, `findb_owner`, `findb_reader` sinh ngẫu nhiên. Tất cả nằm trong Secrets Manager |
 | Cảnh báo qua email | Ổ đĩa còn dưới 10 GB, CPU cao, tín dụng CPU sắp cạn, thiếu bộ nhớ; chi phí **của dự án** vượt 80% của 250 USD hoặc dự báo vượt 250 USD |
@@ -55,11 +55,11 @@ Muốn đổi tên dự án hoặc nhãn: sửa `project`, `owner`, `environment
 | --- | --- |
 | RDS `db.t4g.medium` (trả theo giờ) | khoảng 74 |
 | Ổ đĩa gp3 100 GB | khoảng 12–14 (chưa có giá chính thức vùng Singapore) |
-| Máy trung gian `t4g.nano` | khoảng 4 |
+| Máy trung gian `t4g.small` | khoảng 15 |
 | Địa chỉ IPv4 công khai của máy trung gian | khoảng 3,7 (0,005 USD/giờ) |
-| Secrets Manager (tối đa 4 secret) | khoảng 1,6 (0,40 USD/secret) |
+| Secrets Manager (5 secret: quản trị, 3 tài khoản ứng dụng, `findb/tailscale-authkey`) | khoảng 2 (0,40 USD/secret) |
 | S3, sao lưu tự động, truyền dữ liệu | vài USD |
-| **Tổng** | **khoảng 100** |
+| **Tổng** | **khoảng 110** |
 
 ## Chuẩn bị (làm một lần)
 
@@ -114,6 +114,52 @@ Script chạy lại được nhiều lần: phần nào đã có thì bỏ qua. 
 
 Công cụ đồ hoạ (DBeaver, TablePlus, DataGrip): khi đường hầm đang mở, kết nối tới `localhost:5433`, database `findb`, SSL `require`. Tên đăng nhập và mật khẩu lấy trong Secrets Manager (secret `findb/reader`, `findb/owner`, `findb/loader`).
 
+## Access via Tailscale
+
+Tailscale is the primary path to PostgreSQL; the Session Manager tunnel is the fallback. The bastion `findb-bastion` is a Tailscale subnet router: it joins the tailnet at first boot with `tag:findb` and advertises only `10.20.10.0/23` (both database subnets) and `10.20.0.2/32` (the VPC DNS resolver). It accepts no inbound connection from the internet and offers no Tailscale SSH.
+
+**Prerequisites (done by Thinh in the Tailscale admin console and AWS):**
+
+- Personal tailnet with two-factor authentication and device approval.
+- ACL: `tag:findb` owned by Thinh; Thinh's devices may reach `10.20.10.0/23` on tcp 5432 and the bastion on tcp 443, and `10.20.0.2/32` on udp/tcp 53; nothing else.
+- Split DNS: `ap-southeast-1.rds.amazonaws.com` resolved by nameserver `10.20.0.2`.
+- Auth key (tagged `tag:findb`, pre-approved, single-use, not ephemeral) stored in Secrets Manager as `findb/tailscale-authkey`. The bastion reads it at boot; nobody else needs to see it.
+
+**After the bastion is created or replaced:**
+
+1. In the admin console, *Machines*: check that `findb-bastion` is connected and carries `tag:findb`.
+2. Under *Edit route settings*, approve the two subnet routes unless the ACL approves them automatically (`autoApprovers`).
+3. On the bastion (Session Manager shell) `sudo tailscale status` shows the node as online; `sudo journalctl -u tailscaled` and `/var/log/cloud-init-output.log` show the first-boot log, which never contains the key.
+
+If the join fails (unreadable secret, expired or used key, control plane unreachable), `tailscale up` gives up after 120 seconds, the log says why, and the rest of boot continues: the weekly dump and the Session Manager fallback work as usual. To retry from a Session Manager shell: put a fresh auth key (tagged `tag:findb`, pre-approved, single-use) into the secret, since the old one may be used or expired. If `sudo tailscale status` shows a state other than logged out (for example `NeedsMachineAuth` or `Stopped`), run `sudo tailscale logout` first, because the script skips the join for a node that is not logged out. Then run the first-boot script again: `sudo bash /var/lib/cloud/instance/scripts/part-001`. Every step in it is safe to repeat.
+
+**Connect with psql from a device in the tailnet** (Tailscale running, no tunnel needed). The RDS hostname resolves to its private address through split DNS, and traffic flows through the bastion:
+
+```bash
+cd findb
+DBHOST="$(terraform -chdir=infra output -raw db_host)"
+dig +short "$DBHOST"                # expect a 10.20.10.x or 10.20.11.x address
+S="$(aws secretsmanager get-secret-value --region ap-southeast-1 --secret-id findb/reader --query SecretString --output text)"
+export PGUSER="$(jq -r .username <<<"$S")" PGPASSWORD="$(jq -r .password <<<"$S")"; unset S
+psql "host=$DBHOST port=5432 dbname=findb sslmode=require"
+```
+
+Graphical tools connect the same way: host = the RDS hostname, port 5432, database `findb`, SSL `require`.
+
+**Fallback:** if Tailscale is down or the account is locked, use the Session Manager tunnel as in *Dùng hằng ngày*: `./scripts/tunnel.sh` in one window, then `./scripts/psql.sh` (port 5433 on `localhost`).
+
+## Rotating the Tailscale auth key
+
+The auth key is single-use and is read only when a new bastion joins the tailnet. A running or rebooted bastion keeps its node identity, so a new key is needed only when the bastion is replaced (for example after a change to its user data, or `terraform apply -replace=aws_instance.bastion`). Auth keys also expire (after at most 90 days), so a key that was never used can still be invalid by the time of the next replacement. Tailscale disables node key expiry for tagged devices by default; keep it that way for `findb-bastion` in the admin console.
+
+**Reading a plan:** if `terraform plan` shows `aws_instance.bastion` with `must be replaced`, put a fresh key (tagged `tag:findb`, pre-approved, single-use) into `findb/tailscale-authkey` before running apply, following the steps below.
+
+1. In the Tailscale admin console, *Settings → Keys*: generate an auth key that is tagged `tag:findb`, pre-approved, single-use and not ephemeral.
+2. In the AWS console, Secrets Manager → `findb/tailscale-authkey` → *Retrieve secret value* → *Edit*: paste the key as plain text and save. Do not pass the key on a command line, where it would stay in shell history.
+3. In the admin console, remove the old `findb-bastion` machine, so the new instance can take the same name.
+4. Replace the bastion through Terraform (plan reviewed by Thinh before apply), then follow *After the bastion is created or replaced* above.
+5. Revoke any unused older key under *Settings → Keys*.
+
 ## Thay đổi về sau
 
 - **Nâng cấu hình máy:** sửa `db_instance_class = "db.t4g.large"` trong `terraform.tfvars`, rồi chạy `terraform apply`. Database khởi động lại, gián đoạn vài phút.
@@ -123,7 +169,7 @@ Công cụ đồ hoạ (DBeaver, TablePlus, DataGrip): khi đường hầm đang
 ## Lưu ý an toàn
 
 - File `terraform.tfstate` được tạo trong thư mục này và chứa mật khẩu của 3 tài khoản. Giữ file này trên laptop, sao lưu ở nơi an toàn, không đưa lên Git.
-- Database không có địa chỉ công khai, và máy trung gian không mở cổng vào nào. Muốn vào được phải có quyền AWS (`ssm:StartSession`) và mật khẩu database.
+- Database không có địa chỉ công khai, và máy trung gian không mở cổng vào nào. Muốn vào được phải có một thiết bị đã được duyệt trong tailnet của Thinh (hoặc quyền AWS `ssm:StartSession` cho đường dự phòng) và mật khẩu database.
 
 ## Nhật ký triển khai
 

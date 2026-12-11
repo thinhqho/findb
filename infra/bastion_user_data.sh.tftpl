@@ -79,28 +79,50 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
+# Joins the tailnet. The auth key goes from Secrets Manager into a root-only file on
+# tmpfs (/run) and is passed to Tailscale by path, so it never appears in a shell
+# variable, a process argument or a log. The file is removed when the join ends and,
+# as a safety net, when this script exits.
+TS_KEYFILE=/run/findb-tailscale-authkey
+trap 'rm -f "$TS_KEYFILE"' EXIT
+
+tailscale_join() {
+  { set +x; } 2>/dev/null
+  if ! ( umask 077
+         aws secretsmanager get-secret-value --region ${region} \
+           --secret-id '${tailscale_secret_arn}' --query SecretString --output text \
+           | tr -d '\r\n' > "$TS_KEYFILE" ); then
+    echo "Could not read the Tailscale auth key from Secrets Manager" >&2
+    return 1
+  fi
+  if [ "$(head -c 6 "$TS_KEYFILE")" != "tskey-" ]; then
+    echo "Secret does not hold a Tailscale auth key (expected a value starting with tskey-)" >&2
+    return 1
+  fi
+  if ! tailscale up \
+      --auth-key="file:$TS_KEYFILE" \
+      --timeout=120s \
+      --hostname=findb-bastion \
+      --advertise-tags=tag:findb \
+      --advertise-routes=${tailscale_routes} \
+      --accept-dns=false \
+      --ssh=false; then
+    echo "tailscale up failed or timed out after 120 s" >&2
+    return 1
+  fi
+}
+
 TS_STATE="$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty' || true)"
 if [ "$TS_STATE" = "Running" ]; then
   echo "Tailscale already logged in; skipping tailscale up"
 elif [ -n "$TS_STATE" ] && [ "$TS_STATE" != "NeedsLogin" ] && [ "$TS_STATE" != "NoState" ]; then
   # Logged in but not running (for example Stopped): the single-use key is not read again.
   echo "Tailscale state is $TS_STATE; skipping tailscale up (check with: tailscale status)" >&2
-else
-  # The auth key never appears in logs: xtrace off, no echo, variable unset right after use.
-  { set +x; } 2>/dev/null
-  TS_AUTHKEY="$(aws secretsmanager get-secret-value --region ${region} \
-    --secret-id '${tailscale_secret_arn}' --query SecretString --output text)"
-  case "$TS_AUTHKEY" in
-    tskey-*) ;;
-    *) unset TS_AUTHKEY; echo "Secret does not hold a Tailscale auth key (expected a value starting with tskey-)" >&2; exit 1 ;;
-  esac
-  tailscale up \
-    --authkey="$TS_AUTHKEY" \
-    --hostname=findb-bastion \
-    --advertise-tags=tag:findb \
-    --advertise-routes=${tailscale_routes} \
-    --accept-dns=false \
-    --ssh=false
-  unset TS_AUTHKEY
+elif tailscale_join; then
+  rm -f "$TS_KEYFILE"
   echo "Tailscale up: findb-bastion advertising ${tailscale_routes}"
+else
+  rm -f "$TS_KEYFILE"
+  # Non-fatal: backups and Session Manager keep working; see "Access via Tailscale" in infra/README.md.
+  echo "Tailscale join failed; boot continues without Tailscale" >&2
 fi

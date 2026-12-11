@@ -57,7 +57,7 @@ Muốn đổi tên dự án hoặc nhãn: sửa `project`, `owner`, `environment
 | Ổ đĩa gp3 100 GB | khoảng 12–14 (chưa có giá chính thức vùng Singapore) |
 | Máy trung gian `t4g.small` | khoảng 15 |
 | Địa chỉ IPv4 công khai của máy trung gian | khoảng 3,7 (0,005 USD/giờ) |
-| Secrets Manager (tối đa 4 secret) | khoảng 1,6 (0,40 USD/secret) |
+| Secrets Manager (5 secret: quản trị, 3 tài khoản ứng dụng, `findb/tailscale-authkey`) | khoảng 2 (0,40 USD/secret) |
 | S3, sao lưu tự động, truyền dữ liệu | vài USD |
 | **Tổng** | **khoảng 110** |
 
@@ -131,6 +131,8 @@ Tailscale is the primary path to PostgreSQL; the Session Manager tunnel is the f
 2. Under *Edit route settings*, approve the two subnet routes unless the ACL approves them automatically (`autoApprovers`).
 3. On the bastion (Session Manager shell) `sudo tailscale status` shows the node as online; `sudo journalctl -u tailscaled` and `/var/log/cloud-init-output.log` show the first-boot log, which never contains the key.
 
+If the join fails (unreadable secret, expired or used key, control plane unreachable), `tailscale up` gives up after 120 seconds, the log says why, and the rest of boot continues: the weekly dump and the Session Manager fallback work as usual. After fixing the cause (for example a fresh key in the secret), run the first-boot script again from a Session Manager shell: `sudo bash /var/lib/cloud/instance/scripts/part-001`. Every step in it is safe to repeat.
+
 **Connect with psql from a device in the tailnet** (Tailscale running, no tunnel needed). The RDS hostname resolves to its private address through split DNS, and traffic flows through the bastion:
 
 ```bash
@@ -148,7 +150,9 @@ Graphical tools connect the same way: host = the RDS hostname, port 5432, databa
 
 ## Rotating the Tailscale auth key
 
-The auth key is single-use and is read only when a new bastion joins the tailnet. A running or rebooted bastion keeps its node identity, so a new key is needed only when the bastion is replaced (for example after a change to its user data, or `terraform apply -replace=aws_instance.bastion`). Tailscale disables node key expiry for tagged devices by default; keep it that way for `findb-bastion` in the admin console.
+The auth key is single-use and is read only when a new bastion joins the tailnet. A running or rebooted bastion keeps its node identity, so a new key is needed only when the bastion is replaced (for example after a change to its user data, or `terraform apply -replace=aws_instance.bastion`). Auth keys also expire (after at most 90 days), so a key that was never used can still be invalid by the time of the next replacement. Tailscale disables node key expiry for tagged devices by default; keep it that way for `findb-bastion` in the admin console.
+
+**Reading a plan:** if `terraform plan` shows `aws_instance.bastion` with `must be replaced`, put a fresh key (tagged `tag:findb`, pre-approved, single-use) into `findb/tailscale-authkey` before running apply, following the steps below.
 
 1. In the Tailscale admin console, *Settings → Keys*: generate an auth key that is tagged `tag:findb`, pre-approved, single-use and not ephemeral.
 2. In the AWS console, Secrets Manager → `findb/tailscale-authkey` → *Retrieve secret value* → *Edit*: paste the key as plain text and save. Do not pass the key on a command line, where it would stay in shell history.

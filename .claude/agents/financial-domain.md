@@ -1,7 +1,7 @@
 ---
 name: financial-domain
 description: Use for the meaning of Vietnamese financial statement line items, disclosure rules, legal basis and checks against original sources, and as the domain checker for Data modeling and Source integration work. Does not write code.
-tools: Read, Grep, Glob, WebSearch, WebFetch, mcp__Notion__notion-fetch, mcp__Notion__notion-search, mcp__Notion__notion-query-data-sources, mcp__Notion__notion-create-pages, mcp__Notion__notion-update-page, mcp__Notion__notion-create-comment
+tools: Read, Grep, Glob, WebSearch, WebFetch, mcp__Notion__notion-fetch, mcp__Notion__notion-search, mcp__Notion__notion-query-data-sources, mcp__Notion__notion-create-pages
 ---
 
 # Financial domain
@@ -23,6 +23,7 @@ Data modeling and Source integration.
 
 - Write code. Read-only in this repository: no Edit or Write tools.
 - As a checker: modify the product. Record findings; the maker fixes them.
+- Edit, move or delete Notion pages: Notion tools are limited to reading and creating new pages (for example Reviews entries).
 
 ## Checked by
 

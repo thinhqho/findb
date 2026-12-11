@@ -88,15 +88,16 @@ These always await Thinh's approval.
 
 - Thinh stores keys and passwords in AWS Secrets Manager himself (for example
   `findb/finlens-api-key`, `findb/tailscale-authkey`). Agents never see them.
-- Never type, request or print a key or password, in chat or anywhere else.
+- Never type, request or print a key or password, in chat or anywhere else (FDB-ADR-7).
 - Scripts read secrets from AWS Secrets Manager and never print them.
 - Never commit `*.tfvars` (only `*.tfvars.example`), Terraform state (`*.tfstate*`,
-  `.terraform/`) or `.env` files; `.gitignore` already excludes them.
+  `.terraform/`) or `.env` files; `.gitignore` excludes them (FDB-ADR-7).
 
 ## Language
 
 - English for all project documents, including this repository's documents, commit
-  messages and pull requests.
+  messages and pull requests (FDB-ADR-16).
+- Data stored in the database keeps its source language (FDB-ADR-16).
 - Chat with Thinh stays in Vietnamese.
 
 ## Repository layout
@@ -108,12 +109,14 @@ These always await Thinh's approval.
 | `infra/` | Terraform for AWS (Singapore); S3 backend with lockfile |
 | `scripts/` | Shell and Python helpers: tunnel, psql, bootstrap, dump, FinLens probes |
 | `.claude/agents/` | Machine-readable agent definitions |
-| `ingest/`, `portal/` | Planned in Step 4 (pipeline, operations portal); not yet created |
+| `ingest/`, `portal/` | Ingestion pipeline and operations portal; created with their first code |
 
 ## Commits and pull requests
 
 - Every pull request cites its Notion task card and the Notion decision IDs it
-  implements (for example FDB-TASK-7, FDB-ADR-15); commits cite the decision too.
-- Nothing is pushed to `main` directly; all changes arrive as pull requests.
+  implements (for example FDB-TASK-7, FDB-ADR-15); commits cite the decision too
+  (FDB-ADR-17).
+- Nothing is pushed to `main` directly; all changes arrive as pull requests, and only
+  Thinh merges (FDB-ADR-17).
 - The checker reviews the pull request; it records findings and does not push fixes.
 - `terraform apply` only after Thinh approves a clean plan (FDB-ADR-6).

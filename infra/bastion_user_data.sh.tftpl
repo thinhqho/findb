@@ -1,8 +1,9 @@
 #!/bin/bash
-# Chạy một lần khi máy trung gian khởi động lần đầu
+# Runs once, at the bastion's first boot (cloud-init user data).
+# The Tailscale section is written to be safe if it runs again.
 set -euo pipefail
 
-# t4g.nano chi co 0.5 GB RAM: them 1 GB swap de dnf khong bi het bo nho
+# 1 GB swap so that dnf never runs out of memory
 if [ ! -f /swapfile ]; then
   dd if=/dev/zero of=/swapfile bs=1M count=1024
   chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
@@ -49,3 +50,57 @@ UNIT
 
 systemctl daemon-reload
 systemctl enable --now findb-dump.timer
+
+# ---------------------------------------------------------------------------
+# Tailscale subnet router
+# Joins the tailnet as findb-bastion with tag:findb and advertises only the
+# database subnets and the VPC DNS resolver. No Tailscale SSH.
+# Placed after the dump timer so a Tailscale failure never affects backups.
+# ---------------------------------------------------------------------------
+
+# IP forwarding, persistent across reboots
+cat > /etc/sysctl.d/99-tailscale.conf <<'SYSCTL'
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+SYSCTL
+sysctl -p /etc/sysctl.d/99-tailscale.conf
+
+# Tailscale from its official package repository for Amazon Linux 2023
+if ! command -v tailscale >/dev/null; then
+  dnf install -y --setopt=install_weak_deps=False dnf-plugins-core
+  dnf config-manager --add-repo https://pkgs.tailscale.com/stable/amazon-linux/2023/tailscale.repo
+  dnf install -y tailscale
+fi
+systemctl enable --now tailscaled
+
+# Wait for tailscaled to answer (it reports NeedsLogin or Running once ready)
+for _ in $(seq 1 30); do
+  tailscale status --json >/dev/null 2>&1 && break
+  sleep 2
+done
+
+TS_STATE="$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty' || true)"
+if [ "$TS_STATE" = "Running" ]; then
+  echo "Tailscale already logged in; skipping tailscale up"
+elif [ -n "$TS_STATE" ] && [ "$TS_STATE" != "NeedsLogin" ] && [ "$TS_STATE" != "NoState" ]; then
+  # Logged in but not running (for example Stopped): the single-use key is not read again.
+  echo "Tailscale state is $TS_STATE; skipping tailscale up (check with: tailscale status)" >&2
+else
+  # The auth key never appears in logs: xtrace off, no echo, variable unset right after use.
+  { set +x; } 2>/dev/null
+  TS_AUTHKEY="$(aws secretsmanager get-secret-value --region ${region} \
+    --secret-id '${tailscale_secret_arn}' --query SecretString --output text)"
+  case "$TS_AUTHKEY" in
+    tskey-*) ;;
+    *) unset TS_AUTHKEY; echo "Secret does not hold a Tailscale auth key (expected a value starting with tskey-)" >&2; exit 1 ;;
+  esac
+  tailscale up \
+    --authkey="$TS_AUTHKEY" \
+    --hostname=findb-bastion \
+    --advertise-tags=tag:findb \
+    --advertise-routes=${tailscale_routes} \
+    --accept-dns=false \
+    --ssh=false
+  unset TS_AUTHKEY
+  echo "Tailscale up: findb-bastion advertising ${tailscale_routes}"
+fi

@@ -34,3 +34,7 @@ Yêu cầu PostgreSQL 16 trở lên (đã chạy thử trên 16). Extension duy 
 ## Hạ tầng AWS
 
 Thư mục `infra/` chứa mã Terraform tạo database, mạng, S3, mật khẩu và cảnh báo ở vùng Singapore. Thư mục `scripts/` chứa các script mở đường hầm, cài schema, mở psql và sao lưu. Hướng dẫn từng bước nằm trong `infra/README.md`.
+
+## Documentation
+
+Documents (decisions, specifications, task cards, reviews, agent roster) live in Notion, the source of truth: https://app.notion.com/p/4311903346d68163b096f6130b20b157. Rules for agents working in this repository are in `CLAUDE.md` and `.claude/agents/`.

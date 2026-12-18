@@ -43,8 +43,8 @@ Also from the roster:
 
 Definitions are in `.claude/agents/` and must stay in step with the Notion Agent roster.
 The `mcp__Notion__*` tool names in the agent files assume the Notion connector is named
-"Notion" in the session. The roster's Financial domain agent has two definitions: a maker
-and a reviewer (checker) with read-only tools.
+"Notion" in the session. The Agent roster lists Financial domain and Financial domain
+reviewer as separate entries, each with its own definition.
 
 | Agent | File |
 | --- | --- |
@@ -100,6 +100,8 @@ These always await Thinh's approval.
 - English for all project documents, including this repository's documents, commit
   messages and pull requests (FDB-ADR-16).
 - Data stored in the database keeps its source language (FDB-ADR-16).
+- Table and column comments in the database catalogue (`COMMENT ON`) are written in
+  English (FDB-ADR-16).
 - Chat with Thinh stays in Vietnamese.
 
 ## Repository layout

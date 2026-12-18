@@ -27,7 +27,7 @@ discrepancy handling.
 ## Checked by
 
 - Technical check: Technical review.
-- Domain check: Financial domain.
+- Domain check: Financial domain reviewer (`financial-domain-reviewer`).
 
 ## Read first
 

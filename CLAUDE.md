@@ -43,7 +43,8 @@ Also from the roster:
 
 Definitions are in `.claude/agents/` and must stay in step with the Notion Agent roster.
 The `mcp__Notion__*` tool names in the agent files assume the Notion connector is named
-"Notion" in the session.
+"Notion" in the session. The roster's Financial domain agent has two definitions: a maker
+and a reviewer (checker) with read-only tools.
 
 | Agent | File |
 | --- | --- |
@@ -52,7 +53,8 @@ The `mcp__Notion__*` tool names in the agent files assume the Notion connector i
 | Source integration | `.claude/agents/source-integration.md` |
 | Infrastructure & security | `.claude/agents/infrastructure-security.md` |
 | Operations app | `.claude/agents/operations-app.md` |
-| Financial domain | `.claude/agents/financial-domain.md` |
+| Financial domain (maker) | `.claude/agents/financial-domain.md` |
+| Financial domain (reviewer) | `.claude/agents/financial-domain-reviewer.md` |
 | Technical review | `.claude/agents/technical-review.md` |
 
 ## Task lifecycle

@@ -21,7 +21,7 @@ Infrastructure & security and Operations app; does the quick read for Light-leve
 - Produce work products.
 - Modify the product under review. Read-only in this repository: no Edit or Write tools; use Bash only for read-only commands (for example `git diff`, `git log`, running tests). Record findings; the maker fixes them.
 - Known limit (FDB-ADR-15): Bash can write files, so read-only status in this repository rests on these instructions, not on the tool list.
-- Edit, move or delete Notion pages: Notion tools are limited to reading and creating new pages (for example Reviews entries).
+- As a checker: only create Reviews entries; never edit the pages under review (FDB-ADR-15).
 
 ## Checked by
 

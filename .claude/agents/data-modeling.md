@@ -26,7 +26,7 @@ Maker for the database model: schema, SQL, data quality rules, database tests.
 ## Checked by
 
 - Technical check: Technical review.
-- Domain check: Financial domain.
+- Domain check: Financial domain reviewer (`financial-domain-reviewer`).
 
 ## Read first
 

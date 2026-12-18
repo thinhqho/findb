@@ -29,8 +29,7 @@ definition.
 
 ## Checked by
 
-- Domain check: a fresh `financial-domain-reviewer` session that sees only the original sources.
-- Technical check: Technical review, where relevant.
+A fresh `financial-domain-reviewer` session that sees only the original sources.
 
 ## Read first
 

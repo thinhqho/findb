@@ -83,3 +83,9 @@ variable "vpc_cidr" {
   type    = string
   default = "10.20.0.0/16"
 }
+
+variable "finlens_api_key_secret_name" {
+  description = "Name of the Secrets Manager secret holding the FinLens API key. Created outside Terraform."
+  type        = string
+  default     = "findb/finlens-api-key"
+}

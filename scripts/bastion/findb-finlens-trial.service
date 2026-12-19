@@ -1,0 +1,29 @@
+[Unit]
+Description=findb FinLens trial loader run (FDB-TASK-12)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=findb
+Group=findb
+ExecStart=/opt/findb/bin/finlens-trial-run
+ExecStopPost=+/usr/bin/rm -f /run/findb-finlens-trial.args
+StateDirectory=findb-finlens-trial
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/findb-finlens-trial
+# HOME has no FinLens config file; the loader refuses to start if one appears.
+Environment=HOME=/var/lib/findb-finlens-trial
+TimeoutStartSec=3h
+# Keep Tailscale, the weekly dump and Session Manager responsive on the 2 GB bastion.
+MemoryMax=1400M
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

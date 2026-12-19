@@ -1,0 +1,44 @@
+#!/bin/bash
+# Runs one FinLens trial loader run on the bastion (FDB-TASK-12, FDB-ADR-46).
+# Started by findb-finlens-trial.service (manually, by SSM Run Command, or by its timer).
+# Output is redacted, kept on the bastion for 30 days, and shipped to the CloudWatch log
+# group /findb/finlens-trial; a failed run publishes an alert to the findb SNS topic.
+set -uo pipefail
+
+# Non-secret settings: region, secret names, log group, alert topic, loader module.
+set -a; . /opt/findb/etc/finlens-trial.env; set +a
+# No FINLENS_* variable may reach the loader (API key fallback, base URL redirect, ...).
+for v in $(compgen -e | grep '^FINLENS_' || true); do unset "$v"; done
+# Arguments of a manual run (scripts/bastion_ssm.sh run ...); the unit deletes the file afterwards.
+if [ -r /run/findb-finlens-trial.args ]; then
+  read -r -a EXTRA < /run/findb-finlens-trial.args || true
+  set -- "$@" "${EXTRA[@]}"
+fi
+
+PY=/opt/findb/venv/bin/python
+STATE="${STATE_DIRECTORY:-/var/lib/findb-finlens-trial}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+STREAM="$(hostname -s)/$RUN_ID"
+OUT="$STATE/logs/run-$RUN_ID.log"
+umask 077
+mkdir -p "$STATE/logs"
+cd "$STATE" || exit 1
+
+echo "findb FinLens trial run $RUN_ID: module ${FINDB_LOADER_MODULE} $*" | tee "$OUT"
+if ! "$PY" -I -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('${FINDB_LOADER_MODULE}') is None)"; then
+  echo "Loader module ${FINDB_LOADER_MODULE} is not installed (deploy it with scripts/bastion_ssm.sh install)" | tee -a "$OUT"
+  RC=3
+else
+  "$PY" -I -m "$FINDB_LOADER_MODULE" "$@" 2>&1 | "$PY" -I -m findb_runtime redact | tee -a "$OUT"
+  RC=${PIPESTATUS[0]}
+fi
+echo "findb FinLens trial run $RUN_ID finished with exit code $RC" | tee -a "$OUT"
+
+"$PY" -I -m findb_runtime ship-log "$OUT" "$STREAM" || echo "Could not ship the log to CloudWatch" >&2
+if [ "$RC" -ne 0 ]; then
+  "$PY" -I -m findb_runtime alert "findb FinLens trial run failed" \
+    "Run $RUN_ID on $(hostname -s) exited with code $RC. Log: CloudWatch ${FINDB_LOG_GROUP} stream ${STREAM}, or $OUT on the bastion." \
+    || echo "Could not publish the alert" >&2
+fi
+find "$STATE/logs" -name 'run-*.log' -mtime +30 -delete
+exit "$RC"

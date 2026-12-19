@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily findb FinLens trial run on trading days (installed disabled)
+
+[Timer]
+# 18:15 Vietnam time, Monday to Friday, after the 18:00 end-of-day data is available.
+# Holidays are not skipped here; the loader decides whether a day is a trading day.
+OnCalendar=Mon..Fri *-*-* 18:15:00 Asia/Ho_Chi_Minh
+Persistent=false
+
+[Install]
+WantedBy=timers.target

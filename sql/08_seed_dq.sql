@@ -68,7 +68,7 @@ INSERT INTO gov.data_contract (contract_id, title, version, spec) VALUES
 ('valuation-core', 'Dữ liệu chuẩn cho định giá, backtest và danh mục', '1.0.0', '{
   "sla": {"price_eod": "trong buổi tối của ngày giao dịch", "financial_statement": "trong 1 ngày làm việc sau khi công bố"},
   "usage": "phân tích cá nhân; không chia sẻ ra ngoài",
-  "source_priority": ["manual", "widata", "finlens"],
+  "source_priority": ["manual", "finlens", "widata"],
   "conflict_policy": "lệch vượt ngưỡng: không ghi vào lõi, cách ly, cảnh báo"
 }');
 
@@ -142,21 +142,29 @@ BEGIN
   RETURN QUERY SELECT * FROM gov.dq_metric m WHERE m.measured_at = now();
 END $$;
 
--- ---------- Danh mục dữ liệu: mô tả tiếng Việt ngay trong database ----------
-COMMENT ON SCHEMA gov  IS 'Quản trị dữ liệu: nguồn, lô nạp, vùng thô, ánh xạ mã, xung đột, chất lượng, nhật ký thay đổi';
-COMMENT ON SCHEMA stg  IS 'Vùng kiểm tra và khu cách ly';
-COMMENT ON SCHEMA ref  IS 'Tham chiếu, định danh, công cụ và điều khoản';
-COMMENT ON SCHEMA fin  IS 'Báo cáo tài chính và phân tích từ bên ngoài';
-COMMENT ON SCHEMA mkt  IS 'Thị trường và sự kiện doanh nghiệp';
-COMMENT ON SCHEMA fund IS 'Quỹ: NAV và danh mục nắm giữ';
-COMMENT ON SCHEMA pf   IS 'Danh mục cá nhân';
-COMMENT ON SCHEMA macro IS 'Vĩ mô, hàng hoá, lợi suất';
-COMMENT ON SCHEMA mart IS 'Lớp phân tích: dẫn xuất từ lõi, dựng lại được';
-COMMENT ON TABLE ref.listing IS 'Niêm yết theo thời gian: đổi mã, chuyển sàn tạo dòng mới; công cụ giữ nguyên';
-COMMENT ON TABLE fin.statement_value IS 'Giá trị chỉ tiêu nguyên văn (fact kiểu XBRL)';
-COMMENT ON TABLE fin.statement_note_item IS 'Thuyết minh riêng từng doanh nghiệp, không chuẩn hoá, chỉ để tra cứu';
-COMMENT ON TABLE mkt.price_eod IS 'Giá cuối ngày chưa điều chỉnh, lưu song song theo nguồn';
-COMMENT ON TABLE stg.staging_record IS 'Bản ghi đã chuẩn hoá chờ đối chiếu (pending) hoặc đang cách ly (quarantined)';
-COMMENT ON TABLE gov.source_conflict IS 'Xung đột giữa nguồn vượt ngưỡng và cách giải quyết';
-COMMENT ON COLUMN fin.financial_statement.published_date IS 'Ngày thị trường biết (ngày doanh nghiệp công bố)';
-COMMENT ON COLUMN fin.financial_statement.known_at IS 'Thời điểm hệ thống có số liệu';
+-- ---------- Data catalogue: English descriptions inside the database (FDB-ADR-16) ----------
+COMMENT ON SCHEMA gov  IS 'Data governance: sources, load batches, raw zone, identifier mapping, conflicts, quality, change log';
+COMMENT ON SCHEMA stg  IS 'Staging zone and quarantine';
+COMMENT ON SCHEMA ref  IS 'Reference data, identification, instruments and their terms';
+COMMENT ON SCHEMA fin  IS 'Financial statements and external analysis';
+COMMENT ON SCHEMA mkt  IS 'Market data and corporate events';
+COMMENT ON SCHEMA fund IS 'Funds: NAV and holdings';
+COMMENT ON SCHEMA pf   IS 'Personal portfolio';
+COMMENT ON SCHEMA macro IS 'Macro, commodities, yields';
+COMMENT ON SCHEMA mart IS 'Analytics layer: derived from the core, can be rebuilt';
+COMMENT ON TABLE ref.listing IS 'Listings over time: a ticker change or exchange move creates a new row; the instrument stays the same';
+COMMENT ON TABLE fin.statement_value IS 'Line-item values as published (XBRL-style facts)';
+COMMENT ON TABLE fin.statement_note_item IS 'Company-specific notes, not standardised, for lookup only';
+COMMENT ON TABLE mkt.price_eod IS 'Unadjusted end-of-day prices, stored side by side per source';
+COMMENT ON TABLE stg.staging_record IS 'Standardised records awaiting reconciliation (pending) or in quarantine (quarantined)';
+COMMENT ON TABLE gov.source_conflict IS 'Source differences beyond the threshold and how they were resolved';
+COMMENT ON COLUMN fin.financial_statement.published_date IS 'Date the company disclosed the statement, as given by the source; NULL when the source does not give it. The date the market knew is mart.statement_availability.available_from (FDB-ADR-44): this date; else, for a source''s first version of the period, the published date of WiData''s original version, else the regulatory disclosure deadline; for a later version, or a resolved record holding values of one, the date findb received it (known_at, in Vietnam time)';
+COMMENT ON COLUMN fin.financial_statement.audit_status IS 'Audit status as given by the source; unknown when no source gives it, in which case the latest applicable disclosure deadline is used';
+COMMENT ON COLUMN fin.financial_statement.field_source IS 'Source of each header field (published_date, audit_status, period_basis, template, period_start, period_end); in a resolved record fields can come from different sources';
+COMMENT ON COLUMN mart.valuation_daily.price_source IS 'Source of the price used';
+COMMENT ON COLUMN mart.valuation_daily.shares_source IS 'Source of the share count used';
+COMMENT ON COLUMN mart.valuation_daily.dividend_sources IS 'Sources of the cash dividends in the dividend yield';
+COMMENT ON COLUMN mart.valuation_daily.value_sources IS 'For each statement line item used, the sources of the quarters it was computed from';
+COMMENT ON COLUMN fin.financial_statement.from_restatement IS 'True for a resolved record holding values of a restated version (its source already had an earlier version of the period); it is dated by known_at (FDB-ADR-44)';
+COMMENT ON COLUMN fin.statement_value.source_id IS 'Source of this value; in a resolved record (source manual) each value keeps the source it came from, or manual when entered by hand';
+COMMENT ON COLUMN fin.financial_statement.known_at IS 'Time the system received the figures';

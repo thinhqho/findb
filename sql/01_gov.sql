@@ -2,7 +2,7 @@
 -- 01 QUẢN TRỊ DỮ LIỆU (gov) và VÙNG KIỂM TRA (stg)
 -- =====================================================================
 
--- Nguồn: thứ tự ưu tiên khi phân tích (nhỏ hơn = ưu tiên hơn): manual 0, widata 1, finlens 2
+-- Sources: analysis priority (lower = preferred): manual 0, finlens 1, widata 2 (FDB-ADR-9)
 CREATE TABLE gov.source (
   source_id          text PRIMARY KEY CHECK (source_id ~ '^[a-z_]+$'),
   name               text NOT NULL,
@@ -199,5 +199,5 @@ END $$;
 
 INSERT INTO gov.source (source_id, name, analysis_priority) VALUES
   ('manual',  'Nhập tay (giải quyết xung đột, danh mục cá nhân)', 0),
-  ('widata',  'WiData', 1),
-  ('finlens', 'FinLens', 2);
+  ('finlens', 'FinLens', 1),
+  ('widata',  'WiData', 2);

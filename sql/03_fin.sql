@@ -42,7 +42,7 @@ CREATE TABLE fin.financial_statement (
   period_end     date NOT NULL,
   scope          text NOT NULL CHECK (scope IN ('consolidated','separate','parent')),
   period_basis   text NOT NULL CHECK (period_basis IN ('discrete','ytd')),
-  audit_status   text NOT NULL DEFAULT 'unaudited' CHECK (audit_status IN ('unaudited','reviewed','audited')),
+  audit_status   text NOT NULL DEFAULT 'unknown' CHECK (audit_status IN ('unknown','unaudited','reviewed','audited')),  -- unknown: no source gives it
   template       text NOT NULL CHECK (template IN ('corporate','bank','securities','insurance')),
   currency_code  char(3) NOT NULL DEFAULT 'VND' REFERENCES ref.currency,
   source_id      text NOT NULL REFERENCES gov.source,
@@ -52,6 +52,8 @@ CREATE TABLE fin.financial_statement (
   superseded_at  timestamptz,
   batch_id       bigint REFERENCES gov.load_batch,
   raw_id         bigint REFERENCES gov.raw_record,
+  field_source   jsonb NOT NULL DEFAULT '{}',      -- source of each header field, e.g. {"published_date": "widata"} (FDB-ADR-42)
+  from_restatement boolean NOT NULL DEFAULT false, -- resolved record holding values of a restated version (FDB-ADR-44)
   UNIQUE (issuer_id, fiscal_year, fiscal_period, scope, source_id, version_no),
   CHECK (period_start IS NULL OR period_end > period_start),
   CHECK (published_date IS NULL OR published_date >= period_end),
@@ -67,6 +69,7 @@ CREATE TABLE fin.statement_value (
   statement_id  bigint NOT NULL REFERENCES fin.financial_statement ON DELETE CASCADE,
   line_item_id  integer NOT NULL REFERENCES fin.line_item,
   value         numeric NOT NULL,
+  source_id     text NOT NULL REFERENCES gov.source,  -- source of this value; differs from the statement's in a resolved record (FDB-ADR-42)
   raw_id        bigint REFERENCES gov.raw_record,
   PRIMARY KEY (statement_id, line_item_id)
 );

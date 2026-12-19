@@ -175,8 +175,15 @@ END $$;
 --           audit_status, published_date, values: {"<line_item_id>": value, ...}}
 -- record_key: {issuer_id, fiscal_year, fiscal_period, scope}
 -- ---------------------------------------------------------------------
+-- Header fields of a statement that take the source priority per field (FDB-ADR-42)
+CREATE OR REPLACE FUNCTION stg.statement_header_fields() RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
+  SELECT ARRAY['period_start','period_end','period_basis','template','audit_status','published_date']
+$$;
+
 CREATE OR REPLACE FUNCTION stg.insert_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
 LANGUAGE plpgsql AS $$
+-- Optional payload keys for a resolved record (FDB-ADR-42): field_sources {"<header field>": source},
+-- value_sources {"<line_item_id>": source}. Missing entries take p_source.
 DECLARE v_id bigint; v_ver smallint;
 BEGIN
   SELECT COALESCE(max(version_no), 0) + 1 INTO v_ver FROM fin.financial_statement
@@ -188,22 +195,27 @@ BEGIN
      AND fiscal_period = p_payload->>'fiscal_period' AND scope = p_payload->>'scope' AND source_id = p_source
      AND superseded_at IS NULL;
   INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_start, period_end, scope, period_basis,
-         audit_status, template, source_id, version_no, published_date, batch_id, raw_id)
+         audit_status, template, source_id, version_no, published_date, batch_id, raw_id, field_source)
   VALUES ((p_payload->>'issuer_id')::bigint, (p_payload->>'fiscal_year')::smallint, p_payload->>'fiscal_period',
           (p_payload->>'period_start')::date, (p_payload->>'period_end')::date, p_payload->>'scope', p_payload->>'period_basis',
-          COALESCE(p_payload->>'audit_status', 'unaudited'), p_payload->>'template', p_source, v_ver,
-          (p_payload->>'published_date')::date, p_batch, p_raw)
+          COALESCE(NULLIF(p_payload->>'audit_status', 'unknown'), 'unknown'), p_payload->>'template', p_source, v_ver,
+          (p_payload->>'published_date')::date, p_batch, p_raw,
+          (SELECT COALESCE(jsonb_object_agg(f, COALESCE(p_payload->'field_sources'->>f, p_source)), '{}')
+             FROM unnest(stg.statement_header_fields()) f
+            WHERE p_payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND p_payload->>f = 'unknown')))
   RETURNING statement_id INTO v_id;
-  INSERT INTO fin.statement_value (statement_id, line_item_id, value)
-  SELECT v_id, key::int, value::numeric FROM jsonb_each_text(p_payload->'values');
+  INSERT INTO fin.statement_value (statement_id, line_item_id, value, source_id)
+  SELECT v_id, key::int, value::numeric, COALESCE(p_payload->'value_sources'->>key, p_source) FROM jsonb_each_text(p_payload->'values');
   RETURN v_id;
 END $$;
 
 CREATE OR REPLACE FUNCTION stg.statement_payload(p_statement_id bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('issuer_id', s.issuer_id, 'fiscal_year', s.fiscal_year, 'fiscal_period', s.fiscal_period,
            'scope', s.scope, 'period_start', s.period_start, 'period_end', s.period_end, 'period_basis', s.period_basis,
-           'template', s.template, 'audit_status', s.audit_status, 'published_date', s.published_date,
-           'values', (SELECT jsonb_object_agg(v.line_item_id::text, v.value) FROM fin.statement_value v WHERE v.statement_id = s.statement_id))
+           'template', s.template, 'audit_status', NULLIF(s.audit_status, 'unknown'), 'published_date', s.published_date,
+           'field_sources', s.field_source,
+           'values', (SELECT jsonb_object_agg(v.line_item_id::text, v.value) FROM fin.statement_value v WHERE v.statement_id = s.statement_id),
+           'value_sources', (SELECT jsonb_object_agg(v.line_item_id::text, v.source_id) FROM fin.statement_value v WHERE v.statement_id = s.statement_id))
   FROM fin.financial_statement s WHERE s.statement_id = p_statement_id
 $$;
 
@@ -261,30 +273,61 @@ BEGIN
   RETURN QUERY SELECT n_prom, n_quar;
 END $$;
 
+-- Latest quarantined version of a statement from each source, with the source's priority
+CREATE OR REPLACE FUNCTION stg.statement_candidates(p_key jsonb)
+RETURNS TABLE (staging_id bigint, source_id text, pr smallint, payload jsonb) LANGUAGE sql STABLE AS $$
+  SELECT DISTINCT ON (s.source_id) s.staging_id, s.source_id, g.analysis_priority, s.payload
+  FROM stg.staging_record s JOIN gov.source g USING (source_id)
+  WHERE s.dataset = 'financial_statement' AND s.record_key = p_key AND s.status = 'quarantined'
+  ORDER BY s.source_id, s.staging_id DESC
+$$;
+
+-- Resolved statement, built per value (FDB-ADR-9, FDB-ADR-42): each header field and each line item takes the
+-- resolved conflict value, else the value of the highest-priority quarantined version that has it. A flow line item
+-- is taken only from a version with the resolved period basis, so year-to-date and discrete figures are not mixed.
+-- The source of every value is recorded. If all values come from one source, the record keeps that source;
+-- otherwise it is written with source 'manual'.
 CREATE OR REPLACE FUNCTION stg.finalize_statement(p_key jsonb) RETURNS void LANGUAGE plpgsql AS $$
-DECLARE k record; base stg.staging_record; final jsonb; chosen text; n_sources int; has_manual boolean;
+DECLARE final jsonb := p_key; fsrc jsonb := '{}'; vals jsonb := '{}'; vsrc jsonb := '{}'; f text; v text; src text;
+        k record; one_src text; n_src int; base stg.staging_record;
 BEGIN
-  SELECT count(DISTINCT chosen_source) FILTER (WHERE resolution = 'chose_source'), bool_or(resolution = 'manual_value'), max(chosen_source)
-    INTO n_sources, has_manual, chosen
-  FROM gov.source_conflict WHERE dataset = 'financial_statement' AND record_key = p_key AND status = 'resolved' AND NOT finalized;
-  IF NOT has_manual AND n_sources = 1 THEN
-    SELECT * INTO base FROM stg.staging_record WHERE dataset = 'financial_statement' AND record_key = p_key
-      AND status = 'quarantined' AND source_id = chosen ORDER BY staging_id DESC LIMIT 1;
-    PERFORM stg.insert_statement(base.payload, base.source_id, base.batch_id, base.raw_id);
+  FOREACH f IN ARRAY stg.statement_header_fields() LOOP
+    SELECT c.payload->>f, COALESCE(c.payload->'field_sources'->>f, c.source_id) INTO v, src
+    FROM stg.statement_candidates(p_key) c
+    WHERE c.payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND c.payload->>f = 'unknown')
+    ORDER BY c.pr LIMIT 1;
+    IF v IS NOT NULL THEN
+      final := final || jsonb_build_object(f, v);
+      fsrc := fsrc || jsonb_build_object(f, src);
+    END IF;
+  END LOOP;
+
+  SELECT COALESCE(jsonb_object_agg(x.li, x.val), '{}'), COALESCE(jsonb_object_agg(x.li, x.src), '{}') INTO vals, vsrc
+  FROM (SELECT DISTINCT ON (e.key) e.key AS li, e.value AS val, COALESCE(c.payload->'value_sources'->>e.key, c.source_id) AS src
+        FROM stg.statement_candidates(p_key) c CROSS JOIN LATERAL jsonb_each(c.payload->'values') e
+        JOIN fin.line_item li ON li.line_item_id = e.key::int
+        WHERE li.measure = 'stock' OR c.payload->>'period_basis' = final->>'period_basis'
+        ORDER BY e.key, c.pr) x;
+
+  FOR k IN SELECT field, resolution, chosen_source, resolved_value, values_by_source FROM gov.source_conflict
+           WHERE dataset = 'financial_statement' AND record_key = p_key AND status = 'resolved' AND NOT finalized LOOP
+    vals := vals || jsonb_build_object(split_part(k.field, ':', 2),
+            CASE WHEN k.resolution = 'manual_value' THEN to_jsonb(k.resolved_value) ELSE k.values_by_source->k.chosen_source END);
+    vsrc := vsrc || jsonb_build_object(split_part(k.field, ':', 2),
+            CASE WHEN k.resolution = 'manual_value' THEN 'manual' ELSE k.chosen_source END);
+  END LOOP;
+
+  SELECT count(DISTINCT x), max(x) INTO n_src, one_src
+  FROM (SELECT value AS x FROM jsonb_each_text(vsrc) UNION ALL SELECT value FROM jsonb_each_text(fsrc)) u;
+  final := final || jsonb_build_object('values', vals, 'value_sources', vsrc, 'field_sources', fsrc);
+
+  IF n_src = 1 AND one_src <> 'manual' THEN
+    SELECT s.* INTO base FROM stg.staging_record s JOIN stg.statement_candidates(p_key) c USING (staging_id) WHERE c.source_id = one_src;
+    PERFORM stg.insert_statement(final, one_src, base.batch_id, base.raw_id);
   ELSE
-    SELECT s.* INTO base FROM stg.staging_record s JOIN gov.source g USING (source_id)
-     WHERE s.dataset = 'financial_statement' AND s.record_key = p_key AND s.status = 'quarantined'
-     ORDER BY g.analysis_priority, s.staging_id DESC LIMIT 1;
-    final := base.payload;
-    FOR k IN SELECT field, resolution, chosen_source, resolved_value, values_by_source FROM gov.source_conflict
-             WHERE dataset = 'financial_statement' AND record_key = p_key AND status = 'resolved' AND NOT finalized LOOP
-      final := jsonb_set(final, ARRAY['values', split_part(k.field, ':', 2)],
-               CASE WHEN k.resolution = 'manual_value' THEN to_jsonb(k.resolved_value) ELSE k.values_by_source->k.chosen_source END);
-    END LOOP;
     PERFORM stg.insert_statement(final, 'manual', NULL, NULL);
   END IF;
-  UPDATE stg.staging_record SET status = CASE WHEN staging_id = base.staging_id AND NOT has_manual AND n_sources = 1
-                                              THEN 'promoted' ELSE 'rejected' END,
+  UPDATE stg.staging_record SET status = CASE WHEN staging_id = base.staging_id THEN 'promoted' ELSE 'rejected' END,
          status_reason = 'xung đột đã giải quyết', updated_at = now()
    WHERE dataset = 'financial_statement' AND record_key = p_key AND status = 'quarantined';
 END $$;

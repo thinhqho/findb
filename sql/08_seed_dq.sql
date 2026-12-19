@@ -158,5 +158,8 @@ COMMENT ON TABLE fin.statement_note_item IS 'Company-specific notes, not standar
 COMMENT ON TABLE mkt.price_eod IS 'Unadjusted end-of-day prices, stored side by side per source';
 COMMENT ON TABLE stg.staging_record IS 'Standardised records awaiting reconciliation (pending) or in quarantine (quarantined)';
 COMMENT ON TABLE gov.source_conflict IS 'Source differences beyond the threshold and how they were resolved';
-COMMENT ON COLUMN fin.financial_statement.published_date IS 'Date the market knew (date the company published)';
+COMMENT ON COLUMN fin.financial_statement.published_date IS 'Date the company disclosed the statement, as given by the source; NULL when the source does not give it. The date the market knew is mart.statement_availability.available_from: this date, else another source''s date for the same period, else the regulatory disclosure deadline';
+COMMENT ON COLUMN fin.financial_statement.audit_status IS 'Audit status as given by the source; unknown when no source gives it, in which case the latest applicable disclosure deadline is used';
+COMMENT ON COLUMN fin.financial_statement.field_source IS 'Source of each header field (published_date, audit_status, period_basis, template, period_start, period_end); in a resolved record fields can come from different sources';
+COMMENT ON COLUMN fin.statement_value.source_id IS 'Source of this value; in a resolved record (source manual) each value keeps the source it came from, or manual when entered by hand';
 COMMENT ON COLUMN fin.financial_statement.known_at IS 'Time the system received the figures';

@@ -38,3 +38,18 @@ output "resource_group" {
   description = "Nhóm tài nguyên trong AWS Console (Resource Groups) liệt kê mọi tài nguyên của dự án"
   value       = aws_resourcegroups_group.project.name
 }
+
+output "finlens_api_key_secret_name" {
+  description = "Secret holding the FinLens API key (read by the trial loader on the bastion)"
+  value       = data.aws_secretsmanager_secret.finlens_api_key.name
+}
+
+output "finlens_trial_log_group" {
+  description = "CloudWatch log group of the FinLens trial runs on the bastion"
+  value       = aws_cloudwatch_log_group.finlens_trial.name
+}
+
+output "alerts_topic_arn" {
+  description = "SNS topic for findb alerts (email to the alert address)"
+  value       = aws_sns_topic.alerts.arn
+}

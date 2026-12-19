@@ -12,6 +12,7 @@ Mã Terraform trong thư mục này tạo toàn bộ hạ tầng ở vùng Singa
 | Lưu trữ S3 | `findb-raw-<mã tài khoản>`: dữ liệu thô, giữ vĩnh viễn, sau 90 ngày chuyển sang lớp rẻ hơn. `findb-backup-<mã tài khoản>`: bản `pg_dump`, giữ khoảng một năm |
 | Mật khẩu | Tài khoản quản trị do AWS tự tạo và xoay vòng; 3 tài khoản `findb_loader`, `findb_owner`, `findb_reader` sinh ngẫu nhiên. Tất cả nằm trong Secrets Manager |
 | Cảnh báo qua email | Ổ đĩa còn dưới 10 GB, CPU cao, tín dụng CPU sắp cạn, thiếu bộ nhớ; chi phí **của dự án** vượt 80% của 250 USD hoặc dự báo vượt 250 USD |
+| FinLens trial runtime | Python 3.12 venv on the bastion (`/opt/findb`) with finlens 1.5.0, pandas, pyarrow, psycopg; service `findb-finlens-trial` (timer installed disabled); log group `/findb/finlens-trial` (30 days). See *FinLens trial runtime on the bastion* |
 | Nhóm tài nguyên | `findb-resources` trong AWS Resource Groups: một trang liệt kê mọi tài nguyên của dự án |
 
 ## Đánh dấu tài nguyên của dự án
@@ -159,6 +160,54 @@ The auth key is single-use and is read only when a new bastion joins the tailnet
 3. In the admin console, remove the old `findb-bastion` machine, so the new instance can take the same name.
 4. Replace the bastion through Terraform (plan reviewed by Thinh before apply), then follow *After the bastion is created or replaced* above.
 5. Revoke any unused older key under *Settings → Keys*.
+
+## FinLens trial runtime on the bastion
+
+The FinLens trial loader (FDB-TASK-10) runs on the bastion, inside the VPC (FDB-ADR-46, FDB-TASK-12). Long-term, the ingestion pipeline moves to ECS Fargate and this access is removed.
+
+**Permissions** (inline policy `findb-finlens-trial` on the bastion role, `finlens_trial.tf`):
+
+| Access | Scope |
+| --- | --- |
+| `secretsmanager:GetSecretValue` | `findb/finlens-api-key` and `findb/loader` only, by exact ARN |
+| `s3:PutObject`, `s3:AbortMultipartUpload` | `findb-raw-<account>/raw/finlens/*` only; no read, list or delete. Idempotency is kept in `gov.raw_record`, and bucket versioning keeps any overwritten object |
+| `logs:CreateLogStream`, `logs:PutLogEvents` | Log group `/findb/finlens-trial` only (30-day retention) |
+| `sns:Publish` | Topic `findb-alerts` only |
+
+The FinLens key secret is created and filled by Thinh outside Terraform (`finlens_api_key_secret_name`, default `findb/finlens-api-key`); Terraform reads only its ARN. If that secret is encrypted with a customer-managed KMS key rather than the default `aws/secretsmanager` key, the role also needs `kms:Decrypt` on that key.
+
+**Runtime.** `scripts/bastion/` holds everything installed on the bastion. Nothing is in user data, so installing or updating the runtime never replaces the bastion.
+
+| Path on the bastion | Content |
+| --- | --- |
+| `/opt/findb/venv` | Python 3.12 venv built only from `requirements-finlens-trial.txt`: every package pinned to one aarch64 wheel with its sha256 (`--require-hashes --only-binary=:all: --no-deps`) |
+| `/opt/findb/lib/findb_runtime.py` | The only way the loader gets its FinLens client and database connection (secret handling below) |
+| `/opt/findb/app/ingest/` | Loader code, copied from the repository's `ingest/` at install time |
+| `/opt/findb/etc/rds-ca-bundle.pem` | RDS CA bundle for the region, downloaded from the AWS trust store at install time; checked against `scripts/bastion/rds-ca-bundle.sha256` when a hash is pinned there |
+| `/opt/findb/etc/finlens-trial.env` | Non-secret settings: region, secret names, log group, topic ARN, raw bucket and prefix, loader module (default `ingest.finlens_trial`) |
+| `findb-finlens-trial.service` | One run as system user `findb` (no login), sandboxed (no capabilities, read-only system, private `/tmp` and devices, IPv4/IPv6/Unix sockets only; `systemd-analyze security findb-finlens-trial` shows the rest), `MemoryMax=1400M` so Tailscale and the weekly dump stay responsive |
+| `findb-finlens-trial.timer` | Mon–Fri 18:15 Vietnam time. Installed **disabled**; enabled only when Thinh decides the trial starts |
+
+Each run's output is redacted, kept on the bastion for 30 days (`/var/lib/findb-finlens-trial/logs/`) and shipped to CloudWatch stream `<host>/<run id>` when the run ends. Any result of the unit other than success publishes an alert to `findb-alerts` with the run id and result only: a loader error, a failed log upload, an early abort of the wrapper, the 3-hour timeout or an out-of-memory kill. The post-stop handler (`finlens-trial-poststop`) ships a killed run's partial log before alerting.
+
+**Operating it** (from a checkout with Terraform initialised, in CloudShell, Linux or macOS, after the plan with `finlens_trial.tf` has been applied; every command goes through SSM Run Command and prints the command's output):
+
+```bash
+./scripts/bastion_ssm.sh install      # install or update the venv, helper, units and ingest/ code; ends with a self-check
+./scripts/bastion_ssm.sh check        # packages, secrets readable and non-empty, database login as findb_loader; no FinLens call
+./scripts/bastion_ssm.sh run [ARGS]   # start one run now with the loader's arguments
+./scripts/bastion_ssm.sh status       # service and timer state, last 100 log lines
+./scripts/bastion_ssm.sh timer-on     # daily runs; timer-off stops them
+```
+
+**Secret handling** (FDB-ADR-7; review FDB-REV-20 finding T1-10). The loader obtains secrets only through `findb_runtime`:
+
+- `finlens_client()` reads `findb/finlens-api-key` with boto3, keeps it in memory, and refuses to start if the value is empty or malformed. Accepted formats: the plain key, or JSON `{"api_key": "..."}`.
+- The SDK's fallbacks are closed: every `FINLENS_*` variable (`FINLENS_API_KEY`, `FINLENS_BASE_URL`, `FINLENS_CA_BUNDLE`, ...) is removed by the run wrapper and again by the helper, and the helper refuses to start if `./finlens.toml`, `~/.config/finlens/config.toml` or `$XDG_CONFIG_HOME/finlens/config.toml` exists. `api_key`, `base_url`, `profile` and `ca_bundle` cannot be passed by the caller.
+- `base_url` is pinned to `https://api-py.finlens.vn/v1`, the SDK 1.5.0 default, so the key can go nowhere else.
+- `loader_connect()` reads `findb/loader` the same way and connects to RDS as `findb_loader` with `sslmode=verify-full` against the RDS CA bundle; the password is never in the environment or a file. Host, port, database, user, password and TLS settings cannot be overridden by the caller.
+- Logging: tracebacks are the standard format, never with frame locals; anything shaped like a FinLens key (`flk_...`) is redacted from log lines, the journal and CloudWatch; SNS messages carry no data values.
+- Never put the key in `finlens-trial.env`, the unit, a `finlens.toml` or a command line.
 
 ## Thay đổi về sau
 

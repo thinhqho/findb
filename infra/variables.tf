@@ -67,6 +67,18 @@ variable "monthly_budget_usd" {
   default     = 250
 }
 
+variable "bastion_instance_type" {
+  description = "EC2 instance type of the bastion (Tailscale subnet router and weekly pg_dump)"
+  type        = string
+  default     = "t4g.small"
+}
+
+variable "tailscale_authkey_secret_name" {
+  description = "Name of the Secrets Manager secret holding the bastion's Tailscale auth key. Created outside Terraform."
+  type        = string
+  default     = "findb/tailscale-authkey"
+}
+
 variable "vpc_cidr" {
   type    = string
   default = "10.20.0.0/16"

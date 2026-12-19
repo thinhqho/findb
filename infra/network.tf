@@ -76,6 +76,23 @@ resource "aws_security_group" "bastion" {
     protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
   }
+  # Tailscale connects outbound only: control plane and DERP relays over HTTPS 443 (rule above),
+  # direct WireGuard paths over UDP 41641 and NAT discovery (STUN) over UDP 3478. Replies return
+  # through the stateful security group; no inbound rule is needed.
+  egress {
+    description = "Tailscale direct WireGuard connections"
+    from_port   = 41641
+    to_port     = 41641
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  egress {
+    description = "Tailscale STUN NAT discovery"
+    from_port   = 3478
+    to_port     = 3478
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
   egress {
     description = "PostgreSQL trong VPC"
     from_port   = 5432

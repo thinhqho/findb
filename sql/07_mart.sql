@@ -14,7 +14,7 @@ LANGUAGE sql STABLE AS $$
   WHERE l.is_primary AND l.valid @> p_date
 $$;
 
--- ---------- Giá trị dùng cho phân tích: ưu tiên manual -> widata -> finlens ----------
+-- ---------- Values used for analysis: priority manual -> finlens -> widata (FDB-ADR-9) ----------
 CREATE OR REPLACE VIEW mart.price_eod_best AS
 SELECT DISTINCT ON (p.instrument_id, p.trade_date) p.*
 FROM mkt.price_eod p JOIN gov.source s USING (source_id)

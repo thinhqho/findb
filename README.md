@@ -21,7 +21,7 @@ Yêu cầu PostgreSQL 16 trở lên (đã chạy thử trên 16). Extension duy 
 | `05_fund_pf_macro.sql` | NAV, danh mục quỹ; tài khoản, giao dịch, biến động tiền, điều chỉnh vị thế; chuỗi và quan sát vĩ mô |
 | `06_promotion.sql` | đưa dữ liệu từ vùng kiểm tra vào lõi, phát hiện xung đột, rút về cách ly, giải quyết xung đột |
 | `07_mart.sql` | lớp phân tích: tập công cụ tại ngày, giá trị ưu tiên, BCTC đúng thời điểm, quý rời rạc, TTM, giá điều chỉnh, định giá theo ngày, giá vốn BQGQ và FIFO |
-| `08_seed_dq.sql` | sàn, hạn công bố, chỉ tiêu dùng chung, data contract, quy tắc chất lượng và hàm chạy, mô tả tiếng Việt |
+| `08_seed_dq.sql` | sàn, hạn công bố, chỉ tiêu dùng chung, data contract, quy tắc chất lượng và hàm chạy, data catalogue (English `COMMENT ON`) |
 | `09_roles.sql` | vai trò app_reader, app_loader, app_owner và phân quyền |
 
 ## Quy trình nạp (cho bước sau)

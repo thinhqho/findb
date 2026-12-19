@@ -64,7 +64,7 @@ SELECT * FROM stg.promote('price_eod') \g /dev/null
 
 SELECT t.eq('Hai nguồn khớp: lưu cả hai dòng', (SELECT count(*) FROM mkt.price_eod WHERE trade_date = '2026-12-01'), 2);
 SELECT t.eq('Lệch trong ngưỡng (0,03%): lưu cả hai dòng', (SELECT count(*) FROM mkt.price_eod WHERE trade_date = '2026-12-02'), 2);
-SELECT t.eq('Phân tích dùng WiData khi lệch trong ngưỡng', (SELECT close FROM mart.price_eod_best WHERE trade_date = '2026-12-02'), 28100);
+SELECT t.eq('Analysis uses FinLens before WiData within the threshold (FDB-ADR-9)', (SELECT close FROM mart.price_eod_best WHERE trade_date = '2026-12-02'), 28108);
 SELECT t.eq('Lệch vượt ngưỡng: lõi không còn số ngày 03 (WiData bị rút về)', (SELECT count(*) FROM mkt.price_eod WHERE trade_date = '2026-12-03'), 0);
 SELECT t.eq('Khu cách ly giữ cả hai giá trị ngày 03',
   (SELECT count(*) FROM stg.staging_record WHERE record_key->>'trade_date' = '2026-12-03' AND status = 'quarantined'), 2);
@@ -112,7 +112,8 @@ SELECT t.ok('Thiếu ngày công bố Q2/2026 hợp nhất: dùng hạn TT96 Đi
   (SELECT available_from FROM mart.statement_availability WHERE fiscal_year = 2026 AND fiscal_period = 'Q2') = '2026-07-30');
 SELECT t.ok('Ngày 20/10/2026 chưa có Q3: dùng Q2', (SELECT quarter FROM mart.fundamentals_asof('2026-10-20')) = 2);
 -- FinLens Q3/2026: LNST lệch 0,5 triệu đồng (trong ngưỡng), doanh thu lệch 100 tỷ (vượt ngưỡng)
-SELECT t.stmt('finlens', 2026, 'Q3', '2026-09-30', 'discrete', '2026-10-25', '{"IS.REVENUE":43100,"IS.NPAT_PARENT":5000.0005}');
+-- FinLens has priority over WiData (FDB-ADR-9): the resolved statement is built on the FinLens version
+SELECT t.stmt('finlens', 2026, 'Q3', '2026-09-30', 'discrete', '2026-10-25', '{"IS.REVENUE":43100,"IS.NPAT_PARENT":5000.0005,"BS.EQUITY_TOTAL":136000,"BS.NCI":2000,"BS.TOTAL_ASSETS":250000,"BS.TOTAL_RESOURCES":251000}');
 SELECT * FROM stg.promote_statements() \g /dev/null
 SELECT t.eq('BCTC lệch: chỉ một chỉ tiêu tạo xung đột', (SELECT count(*) FROM gov.source_conflict WHERE dataset = 'financial_statement' AND status = 'open'), 1);
 SELECT t.eq('BCTC Q3/2026 của WiData bị rút khỏi lõi',
@@ -142,16 +143,16 @@ INSERT INTO mkt.shares_outstanding (instrument_id, effective_date, source_id, ou
   (1, '2024-01-01', 'widata', 6396250000), (1, '2026-06-20', 'widata', 7035875000);
 INSERT INTO mkt.price_eod (instrument_id, trade_date, source_id, close) VALUES
   (1, '2026-06-12', 'widata', 26500), (1, '2026-06-15', 'widata', 24200), (1, '2026-08-19', 'widata', 27000),
-  (1, '2026-08-20', 'widata', 26500), (1, '2026-10-20', 'widata', 28000), (1, '2026-12-07', 'widata', 30000),
-  (1, '2026-12-07', 'finlens', 30010);
+  (1, '2026-08-20', 'widata', 26500), (1, '2026-10-20', 'widata', 28000), (1, '2026-12-07', 'widata', 30010),
+  (1, '2026-12-07', 'finlens', 30000);
 INSERT INTO mkt.corporate_action (instrument_id, action_type, status, ex_date, ratio_new, ratio_base, cash_per_share, source_id) VALUES
   (1, 'stock_dividend', 'completed', '2026-06-15', 10, 100, NULL, 'widata'),
   (1, 'cash_dividend', 'completed', '2026-08-20', NULL, NULL, 500, 'widata');
 REFRESH MATERIALIZED VIEW mart.price_adjusted;
 SELECT t.eq('Giá điều chỉnh trước hai sự kiện', (SELECT adj_close FROM mart.price_adjusted WHERE trade_date = '2026-06-12'),
             26500 * (100.0 / 110) * (26500.0 / 27000), 1e-9);
--- TTM sau khi BCTC 2025 được điều chỉnh: Q4/2025 = 15.100 - 10.500 = 4.600 nên TTM = 18.400 tỷ
-SELECT t.eq('P/E ngày 07/12/2026 (dùng BCTC 2025 đã điều chỉnh)', (SELECT pe FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 7035875000::numeric * 30000 / 18400e9);
+-- TTM after the 2025 restatement: Q4/2025 = 15,100 - 10,500 = 4,600; Q3/2026 NPAT from FinLens (5,000.0005), so TTM = 18,400.0005 billion
+SELECT t.eq('P/E ngày 07/12/2026 (dùng BCTC 2025 đã điều chỉnh)', (SELECT pe FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 7035875000::numeric * 30000 / 18400.0005e9);
 SELECT t.eq('P/B ngày 07/12/2026', (SELECT pb FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 7035875000::numeric * 30000 / 134000e9);
 SELECT t.eq('Tỷ suất cổ tức 12 tháng', (SELECT dividend_yield FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 500.0 / 30000);
 CALL mart.refresh_valuation('2026-12-01', '2026-12-07');

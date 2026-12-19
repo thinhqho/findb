@@ -180,10 +180,11 @@ CREATE OR REPLACE FUNCTION stg.statement_header_fields() RETURNS text[] LANGUAGE
   SELECT ARRAY['period_start','period_end','period_basis','template','audit_status','published_date']
 $$;
 
-CREATE OR REPLACE FUNCTION stg.insert_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
+CREATE OR REPLACE FUNCTION stg.insert_resolved_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
 LANGUAGE plpgsql AS $$
--- Optional payload keys for a resolved record (FDB-ADR-42): field_sources {"<header field>": source},
--- value_sources {"<line_item_id>": source}. Missing entries take p_source.
+-- Writes a statement with the provenance given in the payload (FDB-ADR-42): field_sources {"<header field>": source},
+-- value_sources {"<line_item_id>": source}; missing entries take p_source. Called only by stg.finalize_statement;
+-- loaders use stg.insert_statement, which cannot set provenance.
 DECLARE v_id bigint; v_ver smallint;
 BEGIN
   SELECT COALESCE(max(version_no), 0) + 1 INTO v_ver FROM fin.financial_statement
@@ -209,6 +210,15 @@ BEGIN
   RETURN v_id;
 END $$;
 
+-- Writes a statement loaded from one source: every value and header field is recorded under p_source, whatever
+-- the payload says; source 'manual' is written only by conflict resolution (stg.finalize_statement)
+CREATE OR REPLACE FUNCTION stg.insert_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_source = 'manual' THEN RAISE EXCEPTION 'source manual is written only by conflict resolution'; END IF;
+  RETURN stg.insert_resolved_statement(p_payload - 'field_sources' - 'value_sources', p_source, p_batch, p_raw);
+END $$;
+
 CREATE OR REPLACE FUNCTION stg.statement_payload(p_statement_id bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('issuer_id', s.issuer_id, 'fiscal_year', s.fiscal_year, 'fiscal_period', s.fiscal_period,
            'scope', s.scope, 'period_start', s.period_start, 'period_end', s.period_end, 'period_basis', s.period_basis,
@@ -232,14 +242,17 @@ BEGIN
     END IF;
     found_conflict := false;
     -- so với phiên bản hiện hành của nguồn khác, từng chỉ tiêu có ở cả hai
-    FOR o IN SELECT s.statement_id, s.source_id, s.batch_id FROM fin.financial_statement s
+    FOR o IN SELECT s.statement_id, s.source_id, s.batch_id, s.period_basis FROM fin.financial_statement s
              WHERE s.issuer_id = (r.record_key->>'issuer_id')::bigint AND s.fiscal_year = (r.record_key->>'fiscal_year')::smallint
                AND s.fiscal_period = r.record_key->>'fiscal_period' AND s.scope = r.record_key->>'scope'
                AND s.source_id <> r.source_id AND s.superseded_at IS NULL LOOP
       FOR d IN SELECT m.key AS li, m.value::numeric AS mine, v.value AS other
                FROM jsonb_each_text(r.payload->'values') m
                JOIN fin.statement_value v ON v.statement_id = o.statement_id AND v.line_item_id = m.key::int
-               WHERE NOT gov.within_tolerance('financial_statement', 'line_item:' || m.key, m.value::numeric, v.value) LOOP
+               JOIN fin.line_item li ON li.line_item_id = m.key::int
+               -- flow items are compared only between versions with the same period basis
+               WHERE (li.measure = 'stock' OR r.payload->>'period_basis' = o.period_basis)
+                 AND NOT gov.within_tolerance('financial_statement', 'line_item:' || m.key, m.value::numeric, v.value) LOOP
         found_conflict := true;
         INSERT INTO gov.source_conflict (dataset, record_key, field, values_by_source)
         VALUES ('financial_statement', r.record_key, 'line_item:' || d.li,
@@ -282,8 +295,8 @@ RETURNS TABLE (staging_id bigint, source_id text, pr smallint, payload jsonb) LA
   ORDER BY s.source_id, s.staging_id DESC
 $$;
 
--- Resolved statement, built per value (FDB-ADR-9, FDB-ADR-42): each header field and each line item takes the
--- resolved conflict value, else the value of the highest-priority quarantined version that has it. A flow line item
+-- Resolved statement, built per value (FDB-ADR-9, FDB-ADR-42): each header field except the published date and each
+-- line item takes the resolved conflict value, else the value of the highest-priority quarantined version that has it. A flow line item
 -- is taken only from a version with the resolved period basis, so year-to-date and discrete figures are not mixed.
 -- The source of every value is recorded. If all values come from one source, the record keeps that source;
 -- otherwise it is written with source 'manual'.
@@ -291,8 +304,9 @@ CREATE OR REPLACE FUNCTION stg.finalize_statement(p_key jsonb) RETURNS void LANG
 DECLARE final jsonb := p_key; fsrc jsonb := '{}'; vals jsonb := '{}'; vsrc jsonb := '{}'; f text; v text; src text;
         k record; one_src text; n_src int; base stg.staging_record;
 BEGIN
-  FOREACH f IN ARRAY stg.statement_header_fields() LOOP
-    SELECT c.payload->>f, COALESCE(c.payload->'field_sources'->>f, c.source_id) INTO v, src
+  -- published date: only the record's own source's date, set below (FDB-ADR-44)
+  FOREACH f IN ARRAY array_remove(stg.statement_header_fields(), 'published_date') LOOP
+    SELECT c.payload->>f, COALESCE(CASE WHEN c.source_id = 'manual' THEN c.payload->'field_sources'->>f END, c.source_id) INTO v, src
     FROM stg.statement_candidates(p_key) c
     WHERE c.payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND c.payload->>f = 'unknown')
     ORDER BY c.pr LIMIT 1;
@@ -303,7 +317,8 @@ BEGIN
   END LOOP;
 
   SELECT COALESCE(jsonb_object_agg(x.li, x.val), '{}'), COALESCE(jsonb_object_agg(x.li, x.src), '{}') INTO vals, vsrc
-  FROM (SELECT DISTINCT ON (e.key) e.key AS li, e.value AS val, COALESCE(c.payload->'value_sources'->>e.key, c.source_id) AS src
+  FROM (SELECT DISTINCT ON (e.key) e.key AS li, e.value AS val,
+               COALESCE(CASE WHEN c.source_id = 'manual' THEN c.payload->'value_sources'->>e.key END, c.source_id) AS src
         FROM stg.statement_candidates(p_key) c CROSS JOIN LATERAL jsonb_each(c.payload->'values') e
         JOIN fin.line_item li ON li.line_item_id = e.key::int
         WHERE li.measure = 'stock' OR c.payload->>'period_basis' = final->>'period_basis'
@@ -311,6 +326,12 @@ BEGIN
 
   FOR k IN SELECT field, resolution, chosen_source, resolved_value, values_by_source FROM gov.source_conflict
            WHERE dataset = 'financial_statement' AND record_key = p_key AND status = 'resolved' AND NOT finalized LOOP
+    -- a resolved flow value must be on the record's period basis
+    IF EXISTS (SELECT 1 FROM fin.line_item li, stg.statement_candidates(p_key) c
+               WHERE li.line_item_id = split_part(k.field, ':', 2)::int AND li.measure = 'flow'
+                 AND k.values_by_source ? c.source_id AND c.payload->>'period_basis' IS DISTINCT FROM final->>'period_basis') THEN
+      RAISE EXCEPTION 'conflict on % of % is on a different period basis than the resolved record (%)', k.field, p_key, final->>'period_basis';
+    END IF;
     vals := vals || jsonb_build_object(split_part(k.field, ':', 2),
             CASE WHEN k.resolution = 'manual_value' THEN to_jsonb(k.resolved_value) ELSE k.values_by_source->k.chosen_source END);
     vsrc := vsrc || jsonb_build_object(split_part(k.field, ':', 2),
@@ -323,9 +344,16 @@ BEGIN
 
   IF n_src = 1 AND one_src <> 'manual' THEN
     SELECT s.* INTO base FROM stg.staging_record s JOIN stg.statement_candidates(p_key) c USING (staging_id) WHERE c.source_id = one_src;
-    PERFORM stg.insert_statement(final, one_src, base.batch_id, base.raw_id);
+    -- a record from one source keeps that source's own published date; a combined record has none of its own and is
+    -- dated by mart.statement_availability (FDB-ADR-44)
+    IF base.payload->>'published_date' IS NOT NULL THEN
+      final := final || jsonb_build_object('published_date', base.payload->>'published_date');
+      fsrc := fsrc || jsonb_build_object('published_date', one_src);
+      final := final || jsonb_build_object('field_sources', fsrc);
+    END IF;
+    PERFORM stg.insert_resolved_statement(final, one_src, base.batch_id, base.raw_id);
   ELSE
-    PERFORM stg.insert_statement(final, 'manual', NULL, NULL);
+    PERFORM stg.insert_resolved_statement(final, 'manual', NULL, NULL);
   END IF;
   UPDATE stg.staging_record SET status = CASE WHEN staging_id = base.staging_id THEN 'promoted' ELSE 'rejected' END,
          status_reason = 'xung đột đã giải quyết', updated_at = now()

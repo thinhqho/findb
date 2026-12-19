@@ -133,10 +133,13 @@ SELECT t.ok('Resolved Q3/2026: BS.NCI that FinLens omits falls back to WiData, s
   (SELECT value = 2000 AND source_id = 'widata' FROM t.q3val('BS.NCI')));
 SELECT t.ok('Resolved Q3/2026: revenue is the manual value, source manual', (SELECT value = 43000 AND source_id = 'manual' FROM t.q3val('IS.REVENUE')));
 SELECT t.ok('Resolved Q3/2026: NPAT within the threshold comes from FinLens', (SELECT value = 5000.0005 AND source_id = 'finlens' FROM t.q3val('IS.NPAT_PARENT')));
-SELECT t.ok('Resolved Q3/2026: published date and audit status fall back to WiData, period basis from FinLens',
-  (SELECT published_date = '2026-10-25' AND audit_status = 'unaudited'
-          AND field_source = '{"published_date":"widata","audit_status":"widata","period_basis":"finlens","period_end":"finlens","template":"finlens"}'::jsonb
+SELECT t.ok('Resolved Q3/2026: audit status falls back to WiData, period basis from FinLens, no published date of its own',
+  (SELECT published_date IS NULL AND audit_status = 'unaudited'
+          AND field_source = '{"audit_status":"widata","period_basis":"finlens","period_end":"finlens","template":"finlens"}'::jsonb
    FROM fin.financial_statement WHERE fiscal_year = 2026 AND fiscal_period = 'Q3'));
+SELECT t.ok('Resolved Q3/2026 dated by WiData''s original version (withdrawn to quarantine): 25/10/2026',
+  (SELECT available_from = '2026-10-25' AND available_basis = 'widata_original' AND published_date_source = 'widata'
+   FROM mart.statement_availability WHERE fiscal_year = 2026 AND fiscal_period = 'Q3' AND issuer_id = 1));
 SELECT t.ok('FinLens Q1/2026 without published date: market-knew date from WiData (25/04/2026)',
   (SELECT available_from = '2026-04-25' AND published_date_source = 'widata' AND audit_status_used = 'unaudited'
    FROM mart.statement_availability WHERE source_id = 'finlens' AND fiscal_year = 2026 AND fiscal_period = 'Q1'));
@@ -159,6 +162,79 @@ SELECT t.eq('Đúng thời điểm: ngày 01/05/2026 thấy bản điều chỉn
 SELECT t.eq('Phiên bản cũ đánh dấu bị thay, ghi nhật ký UPDATE',
   (SELECT count(*) FROM gov.change_log WHERE table_name = 'fin.financial_statement' AND operation = 'UPDATE'), 1);
 DELETE FROM t.result WHERE name LIKE 'Phiên bản BCTC:%';
+-- Undated versions (FDB-ADR-44): issuer 4, FY2025. WiData v1 published 20/03/2026; FinLens v1 and a restated v2
+-- without dates, v2 received 01/06/2026; WiData restates (v2) on 10/04/2026.
+CREATE FUNCTION t.fy4(p_src text, p_pub date, p_npat numeric, p_audit text) RETURNS bigint LANGUAGE sql AS $$
+  SELECT stg.insert_statement(jsonb_build_object('issuer_id', 4, 'fiscal_year', 2025, 'fiscal_period', 'FY', 'scope', 'consolidated',
+    'period_end', '2025-12-31', 'period_basis', 'discrete', 'template', 'corporate', 'published_date', p_pub, 'audit_status', p_audit,
+    'values', jsonb_build_object((SELECT line_item_id FROM fin.line_item WHERE code = 'IS.NPAT_PARENT')::text, p_npat * 1e9)), p_src, NULL, NULL) $$;
+SELECT t.fy4('widata', '2026-03-20', 1000, 'audited'), t.fy4('finlens', NULL, 1000, NULL) \g /dev/null
+SELECT t.fy4('finlens', NULL, 1100, NULL) \g /dev/null
+UPDATE fin.financial_statement SET known_at = '2026-06-01' WHERE issuer_id = 4 AND source_id = 'finlens' AND version_no = 2;
+SELECT t.fy4('widata', '2026-04-10', 1100, 'audited') \g /dev/null
+CREATE FUNCTION t.npat4(p_date date) RETURNS text LANGUAGE sql AS $$
+  SELECT trunc(value / 1e9) || ':' || source_id FROM mart.statement_value_asof(p_date) WHERE issuer_id = 4 AND code = 'IS.NPAT_PARENT' $$;
+SELECT t.ok('FinLens first version without a date: WiData original date 20/03/2026, unchanged after WiData restates',
+  (SELECT available_from = '2026-03-20' AND available_basis = 'widata_original'
+   FROM mart.statement_availability WHERE issuer_id = 4 AND source_id = 'finlens' AND version_no = 1));
+SELECT t.ok('FinLens restated version without a date: available from when findb received it (01/06/2026)',
+  (SELECT available_from = '2026-06-01' AND available_basis = 'known_at'
+   FROM mart.statement_availability WHERE issuer_id = 4 AND source_id = 'finlens' AND version_no = 2));
+SELECT t.ok('No look-ahead: 25/03/2026 and 01/05/2026 use FinLens version 1 (1,000); 15/06/2026 uses version 2 (1,100)',
+  t.npat4('2026-03-25') = '1000:finlens' AND t.npat4('2026-05-01') = '1000:finlens' AND t.npat4('2026-06-15') = '1100:finlens');
+
+-- Period basis (G2): WiData year-to-date vs FinLens discrete for Q2/2026 of issuer 5. Revenue is not compared across
+-- bases; total assets differ beyond the threshold. Resolved by choosing WiData.
+CREATE FUNCTION t.stg5(p_src text, p_basis text, p_pub date, p_audit text, p_vals jsonb) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO stg.staging_record (source_id, dataset, record_key, payload)
+  SELECT p_src, 'financial_statement', '{"issuer_id":5,"fiscal_year":2026,"fiscal_period":"Q2","scope":"consolidated"}',
+         jsonb_build_object('issuer_id', 5, 'fiscal_year', 2026, 'fiscal_period', 'Q2', 'scope', 'consolidated',
+           'period_end', '2026-06-30', 'period_basis', p_basis, 'template', 'corporate', 'published_date', p_pub, 'audit_status', p_audit,
+           'values', (SELECT jsonb_object_agg(li.line_item_id::text, (e.value)::numeric * 1e9)
+                      FROM jsonb_each_text(p_vals) e JOIN fin.line_item li ON li.code = e.key)) $$;
+SELECT t.stg5('widata', 'ytd', '2026-07-20', 'unaudited', '{"IS.REVENUE":30,"BS.TOTAL_ASSETS":500}'),
+       t.stg5('finlens', 'discrete', NULL, NULL, '{"IS.REVENUE":16,"BS.TOTAL_ASSETS":510}') \g /dev/null
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT t.ok('Different period bases: only total assets conflict, revenue is not compared',
+  (SELECT string_agg(li.code, ',') FROM gov.source_conflict c JOIN fin.line_item li ON li.line_item_id = split_part(c.field, ':', 2)::int
+   WHERE c.record_key->>'issuer_id' = '5' AND c.status = 'open') = 'BS.TOTAL_ASSETS');
+SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE record_key->>'issuer_id' = '5' AND status = 'open'),
+       'chose_source', 'widata', NULL, 'Đối chiếu BCTC gốc', 'https://example.com/x-q2-2026.pdf') \g /dev/null
+SELECT t.ok('Resolved to WiData: discrete basis kept, revenue 16 from FinLens (not WiData year-to-date 30), total assets 500 from WiData',
+  (SELECT s.period_basis = 'discrete' AND s.source_id = 'manual'
+          AND string_agg(li.code || '=' || trunc(v.value / 1e9) || ':' || v.source_id, ' ' ORDER BY li.code)
+              = 'BS.TOTAL_ASSETS=500:widata IS.REVENUE=16:finlens'
+   FROM fin.financial_statement s JOIN fin.statement_value v USING (statement_id) JOIN fin.line_item li USING (line_item_id)
+   WHERE s.issuer_id = 5 GROUP BY s.period_basis, s.source_id));
+
+-- Provenance can be set only through conflict resolution (FDB-ADR-42)
+SELECT stg.insert_statement('{"issuer_id":2,"fiscal_year":2024,"fiscal_period":"Q1","scope":"separate","period_end":"2024-03-31",
+  "period_basis":"discrete","template":"corporate","field_sources":{"template":"manual"}}'::jsonb
+  || jsonb_build_object('values', jsonb_build_object((SELECT line_item_id FROM fin.line_item WHERE code = 'IS.REVENUE')::text, 1),
+                        'value_sources', jsonb_build_object((SELECT line_item_id FROM fin.line_item WHERE code = 'IS.REVENUE')::text, 'widata')),
+  'finlens', NULL, NULL) \g /dev/null
+SELECT t.ok('Loaded statement: provenance in the payload is ignored, every value and field is the loading source''s',
+  (SELECT v.source_id = 'finlens' AND s.field_source->>'template' = 'finlens'
+   FROM fin.financial_statement s JOIN fin.statement_value v USING (statement_id) WHERE s.issuer_id = 2 AND s.fiscal_year = 2024));
+SELECT t.rejects('Loading a statement as source manual is blocked',
+  $$SELECT stg.insert_statement('{"issuer_id":2,"fiscal_year":2023,"fiscal_period":"Q1","scope":"separate","period_end":"2023-03-31","period_basis":"discrete","template":"corporate","values":{}}', 'manual', NULL, NULL)$$);
+SELECT t.ok('Only app_owner may write resolved provenance (stg.insert_resolved_statement)',
+  NOT has_function_privilege('app_loader', 'stg.insert_resolved_statement(jsonb,text,bigint,bigint)', 'EXECUTE')
+  AND has_function_privilege('app_owner', 'stg.insert_resolved_statement(jsonb,text,bigint,bigint)', 'EXECUTE'));
+
+-- Non-controlling interests (G5): consolidated without BS.NCI from any source leaves parent equity unknown;
+-- a separate statement has none, so parent equity is total equity. Issuer 3, 2025, all four quarters.
+CREATE FUNCTION t.q3i(p_scope text, p_q int) RETURNS bigint LANGUAGE sql AS $$
+  SELECT stg.insert_statement(jsonb_build_object('issuer_id', 3, 'fiscal_year', 2025, 'fiscal_period', 'Q' || p_q, 'scope', p_scope,
+    'period_end', make_date(2025, p_q * 3, 1) + interval '1 month' - interval '1 day', 'period_basis', 'discrete', 'template', 'corporate',
+    'published_date', make_date(2025, p_q * 3, 1) + interval '1 month' + interval '19 days', 'audit_status', 'unaudited',
+    'values', (SELECT jsonb_object_agg(li.line_item_id::text, e.v * 1e9) FROM (VALUES ('IS.NPAT_PARENT', 10), ('BS.EQUITY_TOTAL', 400)) e(code, v)
+               JOIN fin.line_item li ON li.code = e.code)), 'widata', NULL, NULL) $$;
+SELECT t.q3i(sc, q) FROM unnest(ARRAY['consolidated','separate']) sc, generate_series(1, 4) q \g /dev/null
+SELECT t.ok('Consolidated without BS.NCI: parent equity and ROE unknown; separate: parent equity = total equity',
+  (SELECT bool_and(CASE scope WHEN 'consolidated' THEN equity_parent IS NULL AND roe_ttm IS NULL ELSE equity_parent = 400e9 END) AND count(*) = 2
+   FROM mart.fundamentals_asof('2026-12-01') WHERE issuer_id = 3));
+
 -- Per-value quarters may mix bases: Q1 discrete (WiData), Q2 year-to-date (FinLens), Q3 discrete (WiData), Q4 from the year (WiData)
 CREATE FUNCTION t.rev(p_src text, p_period text, p_end date, p_basis text, p_bn numeric) RETURNS void LANGUAGE sql AS $$
   SELECT stg.insert_statement(jsonb_build_object('issuer_id', 2, 'fiscal_year', 2025, 'fiscal_period', p_period, 'scope', 'consolidated',
@@ -190,9 +266,14 @@ SELECT t.eq('P/B ngày 07/12/2026', (SELECT pb FROM mart.valuation_on('2026-12-0
 SELECT t.ok('P/B: BS.NCI from WiData, equity from FinLens, price from FinLens, sources shown',
   (SELECT value_sources->'BS.NCI' = '["widata"]' AND value_sources->'BS.EQUITY_TOTAL' = '["finlens", "widata"]'
           AND price_source = 'finlens' FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'));
+SELECT t.ok('Valuation shows the share-count and dividend sources',
+  (SELECT shares_source = 'widata' AND dividend_sources = '{widata}' FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'));
 SELECT t.eq('Tỷ suất cổ tức 12 tháng', (SELECT dividend_yield FROM mart.valuation_on('2026-12-07') WHERE ticker = 'HPG'), 500.0 / 30000);
 CALL mart.refresh_valuation('2026-12-01', '2026-12-07');
 SELECT t.eq('Bảng định giá theo ngày được nạp', (SELECT count(*) FROM mart.valuation_daily WHERE instrument_id = 1), 5);
+SELECT t.ok('Daily valuation table stores the sources',
+  (SELECT price_source = 'finlens' AND shares_source = 'widata' AND value_sources->'BS.NCI' = '["widata"]'
+   FROM mart.valuation_daily WHERE instrument_id = 1 AND as_of = '2026-12-07'));
 
 -- ===================== 5. Danh mục cá nhân =====================
 INSERT INTO pf.account (account_id, broker_id, account_label, account_type) OVERRIDING SYSTEM VALUE VALUES (1, 5, 'Tài khoản chính', 'cash');
@@ -248,8 +329,8 @@ SELECT stg.insert_statement('{"issuer_id":2,"fiscal_year":2026,"fiscal_period":"
   jsonb_build_object((SELECT line_item_id FROM fin.line_item WHERE code = 'IS.REVENUE')::text, 1000e9)), 'finlens', NULL, NULL) \g /dev/null
 SELECT t.ok('Audit status from no source: stored as unknown, no field source',
   (SELECT audit_status = 'unknown' AND NOT field_source ? 'audit_status' FROM fin.financial_statement WHERE issuer_id = 2 AND fiscal_year = 2026));
-SELECT t.ok('Audit status unknown: latest applicable deadline (TT96 reviewed quarter, 30/9 + 45 = 14/11/2026)',
-  (SELECT available_from FROM mart.statement_availability WHERE issuer_id = 2 AND fiscal_year = 2026) = '2026-11-14');
+SELECT t.ok('Audit status unknown, no WiData version: latest applicable deadline (TT96 reviewed quarter, 30/9 + 45 = 14/11/2026)',
+  (SELECT available_from = '2026-11-14' AND available_basis = 'deadline' FROM mart.statement_availability WHERE issuer_id = 2 AND fiscal_year = 2026));
 SELECT t.ok('Mã MIC HOSE = XSTC, UPCoM = XHNX', (SELECT mic FROM ref.exchange WHERE exchange_code='HOSE') = 'XSTC' AND (SELECT mic FROM ref.exchange WHERE exchange_code='UPCOM') = 'XHNX');
 
 SELECT format('%s %2s. %s%s', CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END, n, name, CASE WHEN ok THEN '' ELSE ' — ' || detail END) FROM t.result ORDER BY n;

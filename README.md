@@ -6,7 +6,7 @@ Hiện thực bước 3 trong quy trình khái niệm → logic → vật lý c�
 ```
 createdb findb
 for f in sql/0*.sql; do psql -d findb -v ON_ERROR_STOP=1 -f "$f"; done
-psql -d findb -f tests/test_physical.sql      # 75 checks, rolled back automatically
+psql -d findb -f tests/test_physical.sql      # 87 checks, rolled back automatically
 ```
 Yêu cầu PostgreSQL 16 trở lên (đã chạy thử trên 16). Extension duy nhất: `btree_gist` (có sẵn trên RDS).
 

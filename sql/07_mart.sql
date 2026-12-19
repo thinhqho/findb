@@ -26,43 +26,68 @@ CREATE OR REPLACE FUNCTION mart.shares_on(p_instrument bigint, p_date date) RETU
   ORDER BY so.effective_date DESC, s.analysis_priority LIMIT 1
 $$;
 
--- ---------- Point-in-time financial statements, per value (FDB-ADR-9, FDB-ADR-42) ----------
--- Each statement row keeps its own source's header fields. A header field the source does not give falls back to
--- the current version of the next source in priority order for the same period; the *_source columns name the
--- source used. Date the market knew = published date; without one, period end + the regulatory deadline. When
--- no source gives the audit status ('unknown'), the latest applicable deadline is used, so no figure is used
--- before it could have been published.
+-- ---------- Point-in-time financial statements, per value (FDB-ADR-9, FDB-ADR-42, FDB-ADR-44) ----------
+-- WiData's original (first) version of a period: its published date and audit status. Taken from WiData's
+-- version 1 in the core, else from the first WiData record staged for the period, so it never changes when
+-- WiData restates.
+CREATE OR REPLACE FUNCTION mart.widata_original(p_issuer bigint, p_year smallint, p_period text, p_scope text)
+RETURNS TABLE (published_date date, audit_status text) LANGUAGE sql STABLE AS $$
+  SELECT x.published_date, x.audit_status FROM (
+    SELECT 1 AS ord, f.published_date, f.audit_status
+    FROM fin.financial_statement f
+    WHERE f.source_id = 'widata' AND f.issuer_id = p_issuer AND f.fiscal_year = p_year
+      AND f.fiscal_period = p_period AND f.scope = p_scope AND f.version_no = 1
+    UNION ALL
+    SELECT * FROM (
+      SELECT 2, (r.payload->>'published_date')::date, COALESCE(NULLIF(r.payload->>'audit_status', ''), 'unknown')
+      FROM stg.staging_record r
+      WHERE r.dataset = 'financial_statement' AND r.source_id = 'widata'
+        AND r.record_key = jsonb_build_object('issuer_id', p_issuer, 'fiscal_year', p_year, 'fiscal_period', p_period, 'scope', p_scope)
+      ORDER BY r.staging_id LIMIT 1) st
+  ) x ORDER BY x.ord LIMIT 1
+$$;
+
+-- Date the market knew each statement version (FDB-ADR-44):
+--   * its own published date;
+--   * else, for a source's first version of the period, the published date of WiData's original version;
+--   * else, for a first version, period end + the regulatory deadline (the latest applicable deadline when the
+--     audit status is unknown);
+--   * a later version (restatement) without its own published date: the date findb received it (known_at).
+-- An unknown audit status falls back to WiData's original version. available_basis names the rule used;
+-- the *_source columns name the source of each field used (FDB-ADR-42).
 CREATE OR REPLACE VIEW mart.statement_availability AS
 WITH h AS (
   SELECT s.*,
-         COALESCE(s.published_date, pd.published_date) AS published_date_used,
+         COALESCE(s.published_date, wo.published_date) AS published_date_used,
          CASE WHEN s.published_date IS NOT NULL THEN COALESCE(s.field_source->>'published_date', s.source_id)
-              ELSE pd.src END AS published_date_source,
+              WHEN wo.published_date IS NOT NULL THEN 'widata' END AS published_date_source,
          CASE WHEN s.audit_status <> 'unknown' THEN s.audit_status ELSE COALESCE(au.audit_status, 'unknown') END AS audit_status_used,
          CASE WHEN s.audit_status <> 'unknown' THEN COALESCE(s.field_source->>'audit_status', s.source_id)
-              ELSE au.src END AS audit_status_source
+              WHEN au.audit_status <> 'unknown' THEN 'widata' END AS audit_status_source
   FROM fin.financial_statement s
-  LEFT JOIN LATERAL (
-    SELECT o.published_date, COALESCE(o.field_source->>'published_date', o.source_id) AS src
-    FROM fin.financial_statement o JOIN gov.source g ON g.source_id = o.source_id
-    WHERE o.issuer_id = s.issuer_id AND o.fiscal_year = s.fiscal_year AND o.fiscal_period = s.fiscal_period
-      AND o.scope = s.scope AND o.source_id <> s.source_id AND o.superseded_at IS NULL AND o.published_date IS NOT NULL
-    ORDER BY g.analysis_priority LIMIT 1) pd ON s.published_date IS NULL
-  LEFT JOIN LATERAL (
-    SELECT o.audit_status, COALESCE(o.field_source->>'audit_status', o.source_id) AS src
-    FROM fin.financial_statement o JOIN gov.source g ON g.source_id = o.source_id
-    WHERE o.issuer_id = s.issuer_id AND o.fiscal_year = s.fiscal_year AND o.fiscal_period = s.fiscal_period
-      AND o.scope = s.scope AND o.source_id <> s.source_id AND o.superseded_at IS NULL AND o.audit_status <> 'unknown'
-    ORDER BY g.analysis_priority LIMIT 1) au ON s.audit_status = 'unknown'
+  LEFT JOIN LATERAL mart.widata_original(s.issuer_id, s.fiscal_year, s.fiscal_period, s.scope) wo
+         ON s.published_date IS NULL AND s.version_no = 1 AND s.source_id <> 'widata'
+  LEFT JOIN LATERAL mart.widata_original(s.issuer_id, s.fiscal_year, s.fiscal_period, s.scope) au
+         ON s.audit_status = 'unknown' AND s.source_id <> 'widata'
+),
+d AS (
+  SELECT h.*, h.period_end + (
+           SELECT dl.days_after_period_end FROM fin.disclosure_deadline dl
+           WHERE dl.period_kind = CASE WHEN h.fiscal_period LIKE 'Q%' THEN 'quarter' WHEN h.fiscal_period LIKE 'H%' THEN 'half_year' ELSE 'year' END
+             AND dl.scope = h.scope AND dl.valid_from <= h.period_end AND (dl.valid_to IS NULL OR dl.valid_to > h.period_end)
+             AND (NOT dl.reviewed OR h.audit_status_used IN ('reviewed','unknown'))
+           ORDER BY dl.valid_from DESC, dl.days_after_period_end DESC LIMIT 1) AS deadline_date
+  FROM h
 )
-SELECT h.*,
-       COALESCE(h.published_date_used, h.period_end + (
-         SELECT d.days_after_period_end FROM fin.disclosure_deadline d
-         WHERE d.period_kind = CASE WHEN h.fiscal_period LIKE 'Q%' THEN 'quarter' WHEN h.fiscal_period LIKE 'H%' THEN 'half_year' ELSE 'year' END
-           AND d.scope = h.scope AND d.valid_from <= h.period_end AND (d.valid_to IS NULL OR d.valid_to > h.period_end)
-           AND (NOT d.reviewed OR h.audit_status_used IN ('reviewed','unknown'))
-         ORDER BY d.valid_from DESC, d.days_after_period_end DESC LIMIT 1)) AS available_from
-FROM h;
+SELECT d.*,
+       CASE WHEN d.published_date IS NOT NULL THEN 'published_date'
+            WHEN d.version_no > 1 THEN 'known_at'
+            WHEN d.published_date_used IS NOT NULL THEN 'widata_original'
+            WHEN d.deadline_date IS NOT NULL THEN 'deadline' END AS available_basis,
+       CASE WHEN d.published_date IS NOT NULL THEN d.published_date
+            WHEN d.version_no > 1 THEN d.known_at::date
+            ELSE COALESCE(d.published_date_used, d.deadline_date) END AS available_from
+FROM d;
 
 -- Each line item of each (issuer, year, period, scope) at p_date: among the latest version of each source known
 -- at p_date, the value of the highest-priority source that has it, with that value's source
@@ -181,7 +206,10 @@ LANGUAGE sql STABLE AS $$
     SELECT issuer_id, scope, fiscal_year, quarter, qidx,
       max(value) FILTER (WHERE code = 'IS.REVENUE') AS rev, max(value) FILTER (WHERE code = 'IS.NPAT') AS npat,
       max(value) FILTER (WHERE code = 'IS.NPAT_PARENT') AS npat_parent, max(value) FILTER (WHERE code = 'BS.TOTAL_ASSETS') AS ta,
-      max(value) FILTER (WHERE code = 'BS.EQUITY_TOTAL') AS eq, COALESCE(max(value) FILTER (WHERE code = 'BS.NCI'), 0) AS nci
+      max(value) FILTER (WHERE code = 'BS.EQUITY_TOTAL') AS eq,
+      -- consolidated: no BS.NCI from any source leaves parent equity unknown; separate statements have none
+      CASE WHEN scope = 'consolidated' THEN max(value) FILTER (WHERE code = 'BS.NCI')
+           ELSE COALESCE(max(value) FILTER (WHERE code = 'BS.NCI'), 0) END AS nci
     FROM qv GROUP BY issuer_id, scope, fiscal_year, quarter, qidx),
   t AS (
     SELECT w.*, eq - nci AS eq_parent,
@@ -240,20 +268,24 @@ CREATE UNIQUE INDEX price_adjusted_pk ON mart.price_adjusted (instrument_id, tra
 CREATE OR REPLACE FUNCTION mart.valuation_on(p_date date)
 RETURNS TABLE (instrument_id bigint, ticker text, exchange_code text, issuer_id bigint, as_of date, price_date date,
                price numeric, shares bigint, market_cap numeric, fundamentals_period text, pe numeric, pb numeric,
-               ps numeric, roe_ttm numeric, dividend_yield numeric, price_source text, value_sources jsonb)
+               ps numeric, roe_ttm numeric, dividend_yield numeric,
+               price_source text, shares_source text, dividend_sources text[], value_sources jsonb)
 LANGUAGE sql STABLE AS $$
   SELECT l.instrument_id, l.ticker, l.exchange_code, l.issuer_id, p_date, px.trade_date, px.close, sh.n, px.close * sh.n,
          f.fiscal_year || 'Q' || f.quarter,
          px.close * sh.n / NULLIF(f.npat_parent_ttm, 0), px.close * sh.n / NULLIF(f.equity_parent, 0),
-         px.close * sh.n / NULLIF(f.revenue_ttm, 0), f.roe_ttm, dv.cash / px.close, px.source_id, f.value_sources
+         px.close * sh.n / NULLIF(f.revenue_ttm, 0), f.roe_ttm, dv.cash / px.close,
+         px.source_id, sh.source_id, dv.sources, f.value_sources
   FROM mart.listing_on(p_date) l
   JOIN LATERAL (SELECT trade_date, close, source_id FROM mart.price_eod_best b WHERE b.instrument_id = l.instrument_id AND b.trade_date <= p_date
                 ORDER BY trade_date DESC LIMIT 1) px ON true
-  CROSS JOIN LATERAL (SELECT mart.shares_on(l.instrument_id, p_date) AS n) sh
+  LEFT JOIN LATERAL (SELECT so.outstanding_shares AS n, so.source_id FROM mkt.shares_outstanding so JOIN gov.source s USING (source_id)
+                     WHERE so.instrument_id = l.instrument_id AND so.effective_date <= p_date AND so.outstanding_shares IS NOT NULL
+                     ORDER BY so.effective_date DESC, s.analysis_priority LIMIT 1) sh ON true
   LEFT JOIN LATERAL (SELECT * FROM mart.fundamentals_asof(p_date) fa WHERE fa.issuer_id = l.issuer_id
                      ORDER BY (fa.scope = 'consolidated') DESC LIMIT 1) f ON true
-  LEFT JOIN LATERAL (SELECT sum(c.cash_per_share) AS cash FROM (
-                       SELECT DISTINCT ON (ca.ex_date) ca.cash_per_share FROM mkt.corporate_action ca JOIN gov.source s USING (source_id)
+  LEFT JOIN LATERAL (SELECT sum(c.cash_per_share) AS cash, array_agg(DISTINCT c.source_id) AS sources FROM (
+                       SELECT DISTINCT ON (ca.ex_date) ca.cash_per_share, ca.source_id FROM mkt.corporate_action ca JOIN gov.source s USING (source_id)
                        WHERE ca.instrument_id = l.instrument_id AND ca.action_type = 'cash_dividend' AND ca.status <> 'cancelled'
                          AND ca.ex_date > p_date - 365 AND ca.ex_date <= p_date
                        ORDER BY ca.ex_date, s.analysis_priority) c) dv ON true
@@ -264,6 +296,7 @@ $$;
 CREATE TABLE mart.valuation_daily (
   instrument_id bigint NOT NULL, as_of date NOT NULL, ticker text, price numeric, market_cap numeric,
   pe numeric, pb numeric, ps numeric, roe_ttm numeric, dividend_yield numeric, fundamentals_period text,
+  price_source text, shares_source text, dividend_sources text[], value_sources jsonb,   -- provenance (FDB-ADR-42)
   PRIMARY KEY (instrument_id, as_of)
 );
 CREATE INDEX valuation_daily_date_idx ON mart.valuation_daily (as_of);
@@ -273,8 +306,10 @@ DECLARE d date;
 BEGIN
   DELETE FROM mart.valuation_daily WHERE as_of BETWEEN p_from AND p_to;
   FOR d IN SELECT DISTINCT trade_date FROM mkt.price_eod WHERE trade_date BETWEEN p_from AND p_to ORDER BY 1 LOOP
-    INSERT INTO mart.valuation_daily
-    SELECT instrument_id, as_of, ticker, price, market_cap, pe, pb, ps, roe_ttm, dividend_yield, fundamentals_period
+    INSERT INTO mart.valuation_daily (instrument_id, as_of, ticker, price, market_cap, pe, pb, ps, roe_ttm, dividend_yield,
+                                      fundamentals_period, price_source, shares_source, dividend_sources, value_sources)
+    SELECT instrument_id, as_of, ticker, price, market_cap, pe, pb, ps, roe_ttm, dividend_yield, fundamentals_period,
+           price_source, shares_source, dividend_sources, value_sources
     FROM mart.valuation_on(d);
   END LOOP;
 END $$;

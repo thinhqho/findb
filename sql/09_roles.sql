@@ -22,9 +22,12 @@ GRANT DELETE ON ALL TABLES IN SCHEMA mkt, fin, fund TO app_loader;          -- c
 GRANT INSERT, DELETE ON mart.valuation_daily TO app_loader;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA stg, gov TO app_loader;
 GRANT EXECUTE ON ALL PROCEDURES IN SCHEMA mart TO app_loader;
+-- Provenance of resolved statements (other sources, 'manual') is written only through conflict resolution (FDB-ADR-42)
+REVOKE EXECUTE ON FUNCTION stg.insert_resolved_statement(jsonb, text, bigint, bigint) FROM PUBLIC, app_reader, app_loader;
 
 -- Chủ dữ liệu: giải quyết xung đột, sửa danh mục chỉ tiêu, nhập danh mục cá nhân, chỉnh ngưỡng
 GRANT app_loader TO app_owner;
+GRANT EXECUTE ON FUNCTION stg.insert_resolved_statement(jsonb, text, bigint, bigint) TO app_owner;
 GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA pf TO app_owner;
 GRANT INSERT, UPDATE ON gov.tolerance_rule, gov.dq_rule, gov.data_contract, gov.alert, fin.line_item, fin.disclosure_deadline TO app_owner;
 

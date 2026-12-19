@@ -69,6 +69,10 @@ CREATE OR REPLACE FUNCTION stg.statement_header_fields() RETURNS text[] LANGUAGE
   SELECT ARRAY['period_start','period_end','period_basis','template','audit_status','published_date']
 $$;
 
+CREATE OR REPLACE FUNCTION stg.core_only_payload_keys() RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
+  SELECT ARRAY['version_no','known_at','from_restatement','field_sources','value_sources']
+$$;
+
 CREATE OR REPLACE FUNCTION stg.next_statement_version(p_payload jsonb, p_source text) RETURNS smallint
 LANGUAGE plpgsql AS $$
 DECLARE v_ver smallint;
@@ -142,6 +146,12 @@ BEGIN
   FOR r IN SELECT * FROM stg.staging_record
            WHERE dataset = 'financial_statement' AND status = 'pending' AND (p_batch_id IS NULL OR batch_id = p_batch_id)
            ORDER BY staging_id FOR UPDATE LOOP
+    -- keys written only by stg.statement_payload for a core version withdrawn to quarantine (version and provenance,
+    -- FDB-ADR-42, FDB-ADR-44) are dropped from a loaded record, so stg.finalize_statement can trust them
+    IF r.payload ?| stg.core_only_payload_keys() THEN
+      r.payload := r.payload - stg.core_only_payload_keys();
+      UPDATE stg.staging_record SET payload = r.payload WHERE staging_id = r.staging_id;
+    END IF;
     IF EXISTS (SELECT 1 FROM gov.source_conflict WHERE dataset = 'financial_statement' AND record_key = r.record_key AND status = 'open') THEN
       UPDATE stg.staging_record SET status = 'quarantined', status_reason = 'xung đột đang mở', updated_at = now() WHERE staging_id = r.staging_id;
       n_quar := n_quar + 1; CONTINUE;
@@ -541,7 +551,7 @@ END $$;
 GRANT SELECT ON mart.widata_original, mart.statement_availability TO app_reader;
 GRANT EXECUTE ON FUNCTION mart.statement_value_asof(date), mart.statement_asof(date), mart.quarter_values_asof(date),
   mart.fundamentals_asof(date), mart.valuation_on(date) TO app_reader;
-GRANT EXECUTE ON FUNCTION stg.statement_header_fields(), stg.statement_candidates(jsonb), stg.next_statement_version(jsonb, text),
+GRANT EXECUTE ON FUNCTION stg.statement_header_fields(), stg.core_only_payload_keys(), stg.statement_candidates(jsonb), stg.next_statement_version(jsonb, text),
   stg.insert_statement(jsonb, text, bigint, bigint) TO app_loader;
 REVOKE EXECUTE ON FUNCTION stg.insert_resolved_statement(jsonb, text, bigint, bigint) FROM PUBLIC, app_reader, app_loader;
 GRANT EXECUTE ON FUNCTION stg.insert_resolved_statement(jsonb, text, bigint, bigint) TO app_owner;

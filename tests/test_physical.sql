@@ -269,6 +269,25 @@ SELECT t.ok('Before the restatement was received analysis uses the original FinL
   AND (SELECT trunc(value / 1e9) || ':' || source_id FROM mart.statement_value_asof((now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date + 1)
        WHERE issuer_id = 4 AND fiscal_year = 2024) = '520:manual');
 
+-- A loaded payload cannot claim to be a first version: issuer 3, FY2024. A restated FinLens version arrives with
+-- "version_no":1 and "from_restatement":false; the resolved record must still be a restatement dated by known_at.
+CREATE FUNCTION t.stg3(p_src text, p_pub date, p_audit text, p_npat numeric, p_extra jsonb DEFAULT '{}') RETURNS void LANGUAGE sql AS $$
+  INSERT INTO stg.staging_record (source_id, dataset, record_key, payload)
+  SELECT p_src, 'financial_statement', '{"issuer_id":3,"fiscal_year":2024,"fiscal_period":"FY","scope":"consolidated"}',
+         jsonb_build_object('issuer_id', 3, 'fiscal_year', 2024, 'fiscal_period', 'FY', 'scope', 'consolidated',
+           'period_end', '2024-12-31', 'period_basis', 'discrete', 'template', 'corporate', 'published_date', p_pub, 'audit_status', p_audit,
+           'values', jsonb_build_object((SELECT line_item_id FROM fin.line_item WHERE code = 'IS.NPAT_PARENT')::text, p_npat * 1e9)) || p_extra $$;
+SELECT t.stg3('widata', '2025-03-20', 'audited', 15000), t.stg3('finlens', NULL, NULL, 15000) \g /dev/null
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT t.stg3('finlens', NULL, NULL, 15500, '{"version_no":1,"from_restatement":false,"known_at":"2025-01-01T00:00:00Z"}') \g /dev/null
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE record_key->>'issuer_id' = '3' AND status = 'open'),
+       'manual_value', NULL, 15500e9, 'Theo BCTC điều chỉnh', 'https://example.com/old-fy2024.pdf') \g /dev/null
+SELECT t.ok('Loaded payload claiming version 1: keys dropped; resolved record is a restatement dated by known_at',
+  NOT EXISTS (SELECT 1 FROM stg.staging_record WHERE record_key->>'issuer_id' = '3' AND source_id = 'finlens' AND payload ? 'version_no')
+  AND (SELECT from_restatement AND available_basis = 'known_at' AND available_from = (now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+       FROM mart.statement_availability WHERE issuer_id = 3 AND fiscal_year = 2024 AND source_id = 'manual'));
+
 -- Database roles (sql/09_roles.sql): load as app_loader, resolve as app_owner, read as app_reader
 GRANT USAGE ON SCHEMA t TO app_loader, app_owner, app_reader;
 GRANT INSERT ON t.result TO app_loader, app_owner, app_reader;

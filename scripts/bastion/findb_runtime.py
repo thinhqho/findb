@@ -176,25 +176,39 @@ def finlens_client(**kwargs: Any) -> Any:
 # --------------------------------------------------------------------------- database
 
 
+RDS_CA_BUNDLE = os.environ.get("FINDB_RDS_CA_BUNDLE", "/opt/findb/etc/rds-ca-bundle.pem")
+_LOADER_FIXED = {"host", "hostaddr", "port", "dbname", "user", "password", "passfile", "service",
+                 "sslmode", "sslrootcert", "sslcert", "sslkey", "sslnegotiation", "conninfo", "dsn"}
+
+
 def loader_connect(**kwargs: Any) -> Any:
     """A psycopg connection as findb_loader (role app_loader), credentials from findb/loader.
 
-    The secret holds the RDS host and port 5432, which the bastion reaches directly.
+    The secret holds the RDS host and port 5432, which the bastion reaches directly. The server
+    certificate is verified against the RDS CA bundle (sslmode=verify-full). Connection target,
+    credentials and TLS settings cannot be overridden; other kwargs (for example autocommit,
+    options) are passed to psycopg.connect.
     """
+    forbidden = _LOADER_FIXED & {k.lower() for k in kwargs}
+    if forbidden:
+        raise RuntimeConfigError("not allowed here: " + ", ".join(sorted(forbidden)))
+    if not Path(RDS_CA_BUNDLE).is_file():
+        raise RuntimeConfigError(f"RDS CA bundle missing: {RDS_CA_BUNDLE}")
     import psycopg
 
     s = json.loads(_read_secret(LOADER_SECRET))
     params = {
+        "application_name": "findb-finlens-trial",
+        "connect_timeout": 15,
+        **kwargs,
         "host": s["host"],
         "port": int(s.get("port", 5432)),
         "dbname": s.get("dbname", "findb"),
         "user": s["username"],
         "password": s["password"],
-        "sslmode": "require",
-        "application_name": "findb-finlens-trial",
-        "connect_timeout": 15,
+        "sslmode": "verify-full",
+        "sslrootcert": RDS_CA_BUNDLE,
     }
-    params.update(kwargs)
     try:
         return psycopg.connect(**params)
     finally:
@@ -228,8 +242,11 @@ def ship_log(path: str, stream: str) -> int:
 
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
-            msg = redact(line.rstrip("\n"))[:_MAX_EVENT_BYTES] or " "
-            n = len(msg.encode()) + 26
+            # Limits are in UTF-8 bytes (Vietnamese text is 2-3 bytes per character): cut the
+            # encoded line, dropping any partial character at the cut.
+            raw = redact(line.rstrip("\n")).encode("utf-8")[:_MAX_EVENT_BYTES]
+            msg = raw.decode("utf-8", "ignore") or " "
+            n = len(msg.encode("utf-8")) + 26
             if size + n > _MAX_BATCH_BYTES or len(batch) >= _MAX_BATCH_EVENTS:
                 flush()
             batch.append({"timestamp": now, "message": msg})
@@ -280,9 +297,10 @@ def check() -> int:
     try:
         with loader_connect() as conn:
             user = conn.execute("select current_user").fetchone()[0]
-        report("database connection as loader", True, user)
+        report("database connection as loader (verify-full)", True, user)
     except Exception as e:  # noqa: BLE001
-        report("database connection as loader", False, type(e).__name__)
+        report("database connection as loader (verify-full)", False, type(e).__name__)
+    report("RDS CA bundle installed", Path(RDS_CA_BUNDLE).is_file(), RDS_CA_BUNDLE)
     report("alert topic configured", bool(ALERT_TOPIC_ARN))
     print(f"FinLens endpoint pinned to {FINLENS_BASE_URL}")
     return 1 if failures else 0

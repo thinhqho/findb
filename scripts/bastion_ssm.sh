@@ -1,7 +1,7 @@
 #!/bin/bash
 # Manages the FinLens trial runtime on the findb bastion through SSM Run Command
 # (FDB-TASK-12, FDB-ADR-46). Run from a repository checkout with Terraform initialised in infra/
-# (AWS CloudShell or Thinh's laptop). Nothing secret is sent or printed: the bastion reads the
+# (AWS CloudShell, Linux or macOS). Nothing secret is sent or printed: the bastion reads the
 # FinLens key and the loader password from Secrets Manager itself.
 #
 #   ./scripts/bastion_ssm.sh install          # install or update venv, helper, units and loader code (ingest/)
@@ -48,7 +48,9 @@ case "${1:-}" in
       mkdir -p "$WORK/bundle/app" && cp -r "$ROOT/ingest" "$WORK/bundle/app/ingest"
       find "$WORK/bundle/app" \( -name __pycache__ -o -name '*.pyc' -o -name '.env' -o -name '*.toml' \) -prune -exec rm -rf {} +
     fi
-    B64="$(tar -C "$WORK/bundle" -czf - . | base64 -w0)"
+    # No macOS metadata in the bundle: AppleDouble (._*) files, .DS_Store, extended attributes.
+    find "$WORK/bundle" \( -name '._*' -o -name .DS_Store \) -exec rm -f {} +
+    B64="$(COPYFILE_DISABLE=1 tar -C "$WORK/bundle" -czf - . | base64 | tr -d '\n')"
     if [ "${#B64}" -gt 60000 ]; then echo "Bundle too large for one Run Command (${#B64} bytes)" >&2; exit 1; fi
     SCRIPT="set -euo pipefail
 D=\$(mktemp -d /var/tmp/findb-install.XXXXXX); trap 'rm -rf \"\$D\"' EXIT

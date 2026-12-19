@@ -183,13 +183,14 @@ The FinLens key secret is created and filled by Thinh outside Terraform (`finlen
 | `/opt/findb/venv` | Python 3.12 venv built only from `requirements-finlens-trial.txt`: every package pinned to one aarch64 wheel with its sha256 (`--require-hashes --only-binary=:all: --no-deps`) |
 | `/opt/findb/lib/findb_runtime.py` | The only way the loader gets its FinLens client and database connection (secret handling below) |
 | `/opt/findb/app/ingest/` | Loader code, copied from the repository's `ingest/` at install time |
+| `/opt/findb/etc/rds-ca-bundle.pem` | RDS CA bundle for the region, downloaded from the AWS trust store at install time; checked against `scripts/bastion/rds-ca-bundle.sha256` when a hash is pinned there |
 | `/opt/findb/etc/finlens-trial.env` | Non-secret settings: region, secret names, log group, topic ARN, raw bucket and prefix, loader module (default `ingest.finlens_trial`) |
-| `findb-finlens-trial.service` | One run as system user `findb` (no login), sandboxed, `MemoryMax=1400M` so Tailscale and the weekly dump stay responsive |
+| `findb-finlens-trial.service` | One run as system user `findb` (no login), sandboxed (no capabilities, read-only system, private `/tmp` and devices, IPv4/IPv6/Unix sockets only; `systemd-analyze security findb-finlens-trial` shows the rest), `MemoryMax=1400M` so Tailscale and the weekly dump stay responsive |
 | `findb-finlens-trial.timer` | Mon–Fri 18:15 Vietnam time. Installed **disabled**; enabled only when Thinh decides the trial starts |
 
-Each run's output is redacted, kept on the bastion for 30 days (`/var/lib/findb-finlens-trial/logs/`), shipped to CloudWatch stream `<host>/<run id>`, and a non-zero exit publishes an alert to `findb-alerts` with the run id and exit code only.
+Each run's output is redacted, kept on the bastion for 30 days (`/var/lib/findb-finlens-trial/logs/`) and shipped to CloudWatch stream `<host>/<run id>` when the run ends. Any result of the unit other than success publishes an alert to `findb-alerts` with the run id and result only: a loader error, a failed log upload, an early abort of the wrapper, the 3-hour timeout or an out-of-memory kill. The post-stop handler (`finlens-trial-poststop`) ships a killed run's partial log before alerting.
 
-**Operating it** (from a checkout with Terraform initialised, after the plan with `finlens_trial.tf` has been applied; every command goes through SSM Run Command and prints the command's output):
+**Operating it** (from a checkout with Terraform initialised, in CloudShell, Linux or macOS, after the plan with `finlens_trial.tf` has been applied; every command goes through SSM Run Command and prints the command's output):
 
 ```bash
 ./scripts/bastion_ssm.sh install      # install or update the venv, helper, units and ingest/ code; ends with a self-check
@@ -204,7 +205,7 @@ Each run's output is redacted, kept on the bastion for 30 days (`/var/lib/findb-
 - `finlens_client()` reads `findb/finlens-api-key` with boto3, keeps it in memory, and refuses to start if the value is empty or malformed. Accepted formats: the plain key, or JSON `{"api_key": "..."}`.
 - The SDK's fallbacks are closed: every `FINLENS_*` variable (`FINLENS_API_KEY`, `FINLENS_BASE_URL`, `FINLENS_CA_BUNDLE`, ...) is removed by the run wrapper and again by the helper, and the helper refuses to start if `./finlens.toml`, `~/.config/finlens/config.toml` or `$XDG_CONFIG_HOME/finlens/config.toml` exists. `api_key`, `base_url`, `profile` and `ca_bundle` cannot be passed by the caller.
 - `base_url` is pinned to `https://api-py.finlens.vn/v1`, the SDK 1.5.0 default, so the key can go nowhere else.
-- `loader_connect()` reads `findb/loader` the same way and connects to RDS as `findb_loader` with `sslmode=require`; the password is never in the environment or a file.
+- `loader_connect()` reads `findb/loader` the same way and connects to RDS as `findb_loader` with `sslmode=verify-full` against the RDS CA bundle; the password is never in the environment or a file. Host, port, database, user, password and TLS settings cannot be overridden by the caller.
 - Logging: tracebacks are the standard format, never with frame locals; anything shaped like a FinLens key (`flk_...`) is redacted from log lines, the journal and CloudWatch; SNS messages carry no data values.
 - Never put the key in `finlens-trial.env`, the unit, a `finlens.toml` or a command line.
 

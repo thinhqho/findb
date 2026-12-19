@@ -23,10 +23,12 @@ FINDB_LOADER_MODULE="${FINDB_LOADER_MODULE:-ingest.finlens_trial}"
 
 [ "$(uname -m)" = "aarch64" ] || { echo "Expected an aarch64 (t4g) bastion" >&2; exit 2; }
 
-# 1. Python 3.12 from the Amazon Linux 2023 repository
-if ! command -v "$PYTHON" >/dev/null; then
-  dnf install -y --setopt=install_weak_deps=False python3.12 python3.12-pip
-fi
+# Disk: the venv (several hundred MB) exists twice during a rebuild; the root volume is 8 GB with 1 GB swap.
+FREE_MB="$(df -Pm / | awk 'NR==2 {print $4}')"
+[ "$FREE_MB" -ge 1500 ] || { echo "Only ${FREE_MB} MB free on /; at least 1500 MB needed" >&2; exit 2; }
+
+# 1. Python 3.12 with pip from the Amazon Linux 2023 repository (idempotent; also repairs a missing pip)
+dnf install -y --setopt=install_weak_deps=False python3.12 python3.12-pip openssl
 
 # 2. Service account: no login shell, no home directory
 id findb >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /sbin/nologin findb
@@ -62,6 +64,23 @@ printf '%s\n%s\n' "$BASE/lib" "$BASE/app" > "$SITE/findb.pth"
 # 4. Runtime helper, run wrapper and loader code (if shipped in app/)
 install -m 644 -o root -g root "$SRC/findb_runtime.py" "$BASE/lib/findb_runtime.py"
 install -m 755 -o root -g root "$SRC/finlens-trial-run" "$BASE/bin/finlens-trial-run"
+install -m 755 -o root -g root "$SRC/finlens-trial-poststop" "$BASE/bin/finlens-trial-poststop"
+
+# RDS CA bundle for sslmode=verify-full, from the AWS trust store over HTTPS. If rds-ca-bundle.sha256
+# holds a hash, the download must match it; otherwise the hash is printed so it can be pinned.
+CA_URL="https://truststore.pki.rds.amazonaws.com/$FINDB_REGION/$FINDB_REGION-bundle.pem"
+CA_TMP="$(mktemp /var/tmp/rds-ca.XXXXXX)"
+curl -fsS --proto '=https' --tlsv1.2 --max-time 60 -o "$CA_TMP" "$CA_URL"
+CA_SHA="$(sha256sum "$CA_TMP" | cut -d' ' -f1)"
+CA_PIN="$(grep -Eo '^[0-9a-f]{64}' "$SRC/rds-ca-bundle.sha256" 2>/dev/null || true)"
+if [ -n "$CA_PIN" ] && [ "$CA_PIN" != "$CA_SHA" ]; then
+  rm -f "$CA_TMP"; echo "RDS CA bundle hash $CA_SHA does not match the pinned $CA_PIN" >&2; exit 1
+fi
+N_CERTS="$(grep -c 'BEGIN CERTIFICATE' "$CA_TMP" || true)"
+openssl crl2pkcs7 -nocrl -certfile "$CA_TMP" | openssl pkcs7 -print_certs -noout | grep -q "Amazon RDS $FINDB_REGION" \
+  || { rm -f "$CA_TMP"; echo "Downloaded file is not the RDS $FINDB_REGION CA bundle" >&2; exit 1; }
+install -m 644 -o root -g root "$CA_TMP" "$BASE/etc/rds-ca-bundle.pem" && rm -f "$CA_TMP"
+echo "RDS CA bundle: $N_CERTS certificates, sha256 $CA_SHA${CA_PIN:+ (matches pin)}"
 if [ -d "$SRC/app" ]; then
   rm -rf "$BASE/app.new" && cp -r "$SRC/app" "$BASE/app.new"
   chown -R root:root "$BASE/app.new" && chmod -R u=rwX,go=rX "$BASE/app.new"

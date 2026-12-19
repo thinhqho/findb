@@ -1,0 +1,28 @@
+#!/bin/bash
+# ExecStopPost of findb-finlens-trial.service (FDB-TASK-12, FDB-ADR-46). Runs after every run,
+# including a timeout, an out-of-memory kill or an early abort of the wrapper. On any result
+# other than success it ships the run's log if the wrapper could not, then publishes an alert
+# to findb-alerts. The alert carries the run id and result only, never data values.
+set -uo pipefail
+[ "${SERVICE_RESULT:-success}" = "success" ] && exit 0
+
+PY=/opt/findb/venv/bin/python
+STATE="${STATE_DIRECTORY:-/var/lib/findb-finlens-trial}"
+RUN_ID="" STREAM="" OUT=""
+if [ -r "$STATE/current-run" ]; then
+  # shellcheck disable=SC1091
+  . "$STATE/current-run"
+fi
+SHIPPED="not available"
+if [ -n "$OUT" ] && [ -f "$OUT" ]; then
+  if [ -f "$OUT.shipped" ]; then
+    SHIPPED="CloudWatch ${FINDB_LOG_GROUP:-} stream $STREAM"
+  elif "$PY" -I -m findb_runtime ship-log "$OUT" "$STREAM"; then
+    touch "$OUT.shipped"; SHIPPED="CloudWatch ${FINDB_LOG_GROUP:-} stream $STREAM (partial)"
+  else
+    SHIPPED="not shipped; on the bastion at $OUT"
+  fi
+fi
+"$PY" -I -m findb_runtime alert "findb FinLens trial run failed" \
+  "Unit findb-finlens-trial on $(hostname -s) ended with result ${SERVICE_RESULT} (${EXIT_CODE:-?} ${EXIT_STATUS:-?}). Run: ${RUN_ID:-not started}. Log: $SHIPPED." \
+  || { echo "Could not publish the alert" >&2; exit 1; }

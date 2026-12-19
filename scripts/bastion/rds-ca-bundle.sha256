@@ -1,0 +1,4 @@
+# sha256 of https://truststore.pki.rds.amazonaws.com/ap-southeast-1/ap-southeast-1-bundle.pem.
+# When a line below holds a hash, install_finlens_runtime.sh refuses any other bundle. Empty until
+# the first install prints the hash (or it is computed in CloudShell with: curl -fsS <url> | sha256sum);
+# AWS changes the file when it adds or retires CAs, so update the pin then.

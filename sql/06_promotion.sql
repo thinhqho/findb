@@ -180,12 +180,10 @@ CREATE OR REPLACE FUNCTION stg.statement_header_fields() RETURNS text[] LANGUAGE
   SELECT ARRAY['period_start','period_end','period_basis','template','audit_status','published_date']
 $$;
 
-CREATE OR REPLACE FUNCTION stg.insert_resolved_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
+-- Supersedes the current version of the same source and period and returns the next version number
+CREATE OR REPLACE FUNCTION stg.next_statement_version(p_payload jsonb, p_source text) RETURNS smallint
 LANGUAGE plpgsql AS $$
--- Writes a statement with the provenance given in the payload (FDB-ADR-42): field_sources {"<header field>": source},
--- value_sources {"<line_item_id>": source}; missing entries take p_source. Called only by stg.finalize_statement;
--- loaders use stg.insert_statement, which cannot set provenance.
-DECLARE v_id bigint; v_ver smallint;
+DECLARE v_ver smallint;
 BEGIN
   SELECT COALESCE(max(version_no), 0) + 1 INTO v_ver FROM fin.financial_statement
    WHERE issuer_id = (p_payload->>'issuer_id')::bigint AND fiscal_year = (p_payload->>'fiscal_year')::smallint
@@ -195,35 +193,61 @@ BEGIN
    WHERE issuer_id = (p_payload->>'issuer_id')::bigint AND fiscal_year = (p_payload->>'fiscal_year')::smallint
      AND fiscal_period = p_payload->>'fiscal_period' AND scope = p_payload->>'scope' AND source_id = p_source
      AND superseded_at IS NULL;
-  INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_start, period_end, scope, period_basis,
-         audit_status, template, source_id, version_no, published_date, batch_id, raw_id, field_source)
-  VALUES ((p_payload->>'issuer_id')::bigint, (p_payload->>'fiscal_year')::smallint, p_payload->>'fiscal_period',
-          (p_payload->>'period_start')::date, (p_payload->>'period_end')::date, p_payload->>'scope', p_payload->>'period_basis',
-          COALESCE(NULLIF(p_payload->>'audit_status', 'unknown'), 'unknown'), p_payload->>'template', p_source, v_ver,
-          (p_payload->>'published_date')::date, p_batch, p_raw,
-          (SELECT COALESCE(jsonb_object_agg(f, COALESCE(p_payload->'field_sources'->>f, p_source)), '{}')
-             FROM unnest(stg.statement_header_fields()) f
-            WHERE p_payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND p_payload->>f = 'unknown')))
-  RETURNING statement_id INTO v_id;
-  INSERT INTO fin.statement_value (statement_id, line_item_id, value, source_id)
-  SELECT v_id, key::int, value::numeric, COALESCE(p_payload->'value_sources'->>key, p_source) FROM jsonb_each_text(p_payload->'values');
-  RETURN v_id;
+  RETURN v_ver;
 END $$;
 
 -- Writes a statement loaded from one source: every value and header field is recorded under p_source, whatever
 -- the payload says; source 'manual' is written only by conflict resolution (stg.finalize_statement)
 CREATE OR REPLACE FUNCTION stg.insert_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
 LANGUAGE plpgsql AS $$
+DECLARE v_id bigint; v_ver smallint;
 BEGIN
   IF p_source = 'manual' THEN RAISE EXCEPTION 'source manual is written only by conflict resolution'; END IF;
-  RETURN stg.insert_resolved_statement(p_payload - 'field_sources' - 'value_sources', p_source, p_batch, p_raw);
+  v_ver := stg.next_statement_version(p_payload, p_source);
+  INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_start, period_end, scope, period_basis,
+         audit_status, template, source_id, version_no, published_date, batch_id, raw_id, field_source)
+  VALUES ((p_payload->>'issuer_id')::bigint, (p_payload->>'fiscal_year')::smallint, p_payload->>'fiscal_period',
+          (p_payload->>'period_start')::date, (p_payload->>'period_end')::date, p_payload->>'scope', p_payload->>'period_basis',
+          COALESCE(NULLIF(p_payload->>'audit_status', 'unknown'), 'unknown'), p_payload->>'template', p_source, v_ver,
+          (p_payload->>'published_date')::date, p_batch, p_raw,
+          (SELECT COALESCE(jsonb_object_agg(f, p_source), '{}') FROM unnest(stg.statement_header_fields()) f
+            WHERE p_payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND p_payload->>f = 'unknown')))
+  RETURNING statement_id INTO v_id;
+  INSERT INTO fin.statement_value (statement_id, line_item_id, value, source_id)
+  SELECT v_id, key::int, value::numeric, p_source FROM jsonb_each_text(p_payload->'values');
+  RETURN v_id;
+END $$;
+
+-- Writes a resolved statement with the provenance given in the payload (FDB-ADR-42): field_sources
+-- {"<header field>": source}, value_sources {"<line_item_id>": source}; missing entries take p_source.
+-- from_restatement marks a record holding values of a restated version (FDB-ADR-44). Called by
+-- stg.finalize_statement; executable by app_owner only (sql/09_roles.sql).
+CREATE OR REPLACE FUNCTION stg.insert_resolved_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE v_id bigint; v_ver smallint;
+BEGIN
+  v_ver := stg.next_statement_version(p_payload, p_source);
+  INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_start, period_end, scope, period_basis,
+         audit_status, template, source_id, version_no, published_date, batch_id, raw_id, field_source, from_restatement)
+  VALUES ((p_payload->>'issuer_id')::bigint, (p_payload->>'fiscal_year')::smallint, p_payload->>'fiscal_period',
+          (p_payload->>'period_start')::date, (p_payload->>'period_end')::date, p_payload->>'scope', p_payload->>'period_basis',
+          COALESCE(NULLIF(p_payload->>'audit_status', 'unknown'), 'unknown'), p_payload->>'template', p_source, v_ver,
+          (p_payload->>'published_date')::date, p_batch, p_raw,
+          (SELECT COALESCE(jsonb_object_agg(f, COALESCE(p_payload->'field_sources'->>f, p_source)), '{}')
+             FROM unnest(stg.statement_header_fields()) f
+            WHERE p_payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND p_payload->>f = 'unknown')),
+          COALESCE((p_payload->>'from_restatement')::boolean, false))
+  RETURNING statement_id INTO v_id;
+  INSERT INTO fin.statement_value (statement_id, line_item_id, value, source_id)
+  SELECT v_id, key::int, value::numeric, COALESCE(p_payload->'value_sources'->>key, p_source) FROM jsonb_each_text(p_payload->'values');
+  RETURN v_id;
 END $$;
 
 CREATE OR REPLACE FUNCTION stg.statement_payload(p_statement_id bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('issuer_id', s.issuer_id, 'fiscal_year', s.fiscal_year, 'fiscal_period', s.fiscal_period,
            'scope', s.scope, 'period_start', s.period_start, 'period_end', s.period_end, 'period_basis', s.period_basis,
            'template', s.template, 'audit_status', NULLIF(s.audit_status, 'unknown'), 'published_date', s.published_date,
-           'field_sources', s.field_source,
+           'field_sources', s.field_source, 'version_no', s.version_no, 'known_at', s.known_at, 'from_restatement', s.from_restatement,
            'values', (SELECT jsonb_object_agg(v.line_item_id::text, v.value) FROM fin.statement_value v WHERE v.statement_id = s.statement_id),
            'value_sources', (SELECT jsonb_object_agg(v.line_item_id::text, v.source_id) FROM fin.statement_value v WHERE v.statement_id = s.statement_id))
   FROM fin.financial_statement s WHERE s.statement_id = p_statement_id
@@ -302,7 +326,7 @@ $$;
 -- otherwise it is written with source 'manual'.
 CREATE OR REPLACE FUNCTION stg.finalize_statement(p_key jsonb) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE final jsonb := p_key; fsrc jsonb := '{}'; vals jsonb := '{}'; vsrc jsonb := '{}'; f text; v text; src text;
-        k record; one_src text; n_src int; base stg.staging_record;
+        k record; one_src text; n_src int; base stg.staging_record; restated boolean;
 BEGIN
   -- published date: only the record's own source's date, set below (FDB-ADR-44)
   FOREACH f IN ARRAY array_remove(stg.statement_header_fields(), 'published_date') LOOP
@@ -338,9 +362,27 @@ BEGIN
             CASE WHEN k.resolution = 'manual_value' THEN 'manual' ELSE k.chosen_source END);
   END LOOP;
 
+  -- FDB-ADR-44: a record holding values of a restated version (its source already had an earlier version of the
+  -- period) is dated like a later version, by the date findb received it (mart.statement_availability)
+  SELECT bool_or(c.source_id = 'manual' AND COALESCE((c.payload->>'from_restatement')::boolean, false)
+                 OR c.source_id <> 'manual' AND (
+                      COALESCE((c.payload->>'version_no')::int, 1) > 1
+                      OR (c.payload->>'version_no' IS NULL AND (
+                            EXISTS (SELECT 1 FROM fin.financial_statement f
+                                    WHERE f.source_id = c.source_id AND f.issuer_id = (p_key->>'issuer_id')::bigint
+                                      AND f.fiscal_year = (p_key->>'fiscal_year')::smallint
+                                      AND f.fiscal_period = p_key->>'fiscal_period' AND f.scope = p_key->>'scope')
+                            OR EXISTS (SELECT 1 FROM stg.staging_record e
+                                       WHERE e.dataset = 'financial_statement' AND e.source_id = c.source_id
+                                         AND e.record_key = p_key AND e.staging_id < c.staging_id AND e.status = 'promoted')))))
+    INTO restated
+  FROM stg.statement_candidates(p_key) c
+  WHERE c.source_id IN (SELECT value FROM jsonb_each_text(vsrc) UNION SELECT value FROM jsonb_each_text(fsrc));
+
   SELECT count(DISTINCT x), max(x) INTO n_src, one_src
   FROM (SELECT value AS x FROM jsonb_each_text(vsrc) UNION ALL SELECT value FROM jsonb_each_text(fsrc)) u;
-  final := final || jsonb_build_object('values', vals, 'value_sources', vsrc, 'field_sources', fsrc);
+  final := final || jsonb_build_object('values', vals, 'value_sources', vsrc, 'field_sources', fsrc,
+                                       'from_restatement', COALESCE(restated, false));
 
   IF n_src = 1 AND one_src <> 'manual' THEN
     SELECT s.* INTO base FROM stg.staging_record s JOIN stg.statement_candidates(p_key) c USING (staging_id) WHERE c.source_id = one_src;

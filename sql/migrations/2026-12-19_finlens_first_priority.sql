@@ -1,10 +1,10 @@
 -- =====================================================================
 -- Align an existing database with FDB-ADR-9, FDB-ADR-42 and FDB-ADR-44 (FDB-TASK-2); English catalogue (FDB-ADR-16)
 --   1. Source priority manual 0, finlens 1, widata 2 (gov.source, valuation-core data contract).
---   2. Per-value provenance: fin.statement_value.source_id, fin.financial_statement.field_source, audit status
---      'unknown'; existing rows are filled in with their statement's source; FinLens rows (FinLens gives no audit
---      status) are set to unknown.
---   3. Statement loading, resolution (stg) and analysis (mart) functions as in sql/06 and sql/07, including the
+--   2. Per-value provenance: fin.statement_value.source_id, fin.financial_statement.field_source and
+--      from_restatement, audit status 'unknown'; existing rows are filled in with their statement's source;
+--      FinLens rows (FinLens gives no audit status) are set to unknown.
+--   3. Statement loading, resolution (stg) and analysis (mart) objects as in sql/06 and sql/07, including the
 --      availability dates of FDB-ADR-44 and the provenance columns of mart.valuation_daily.
 --   4. English catalogue comments, as in sql/08.
 --   5. Rebuild of stored derived data: mart.price_adjusted and mart.valuation_daily over its stored range.
@@ -44,6 +44,7 @@ ALTER TABLE fin.financial_statement ADD CONSTRAINT financial_statement_audit_sta
 ALTER TABLE fin.financial_statement ALTER COLUMN audit_status SET DEFAULT 'unknown';
 
 ALTER TABLE fin.financial_statement ADD COLUMN IF NOT EXISTS field_source jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE fin.financial_statement ADD COLUMN IF NOT EXISTS from_restatement boolean NOT NULL DEFAULT false;
 UPDATE fin.financial_statement s
 SET field_source = (SELECT COALESCE(jsonb_object_agg(f, s.source_id), '{}') FROM unnest(ARRAY['period_start','period_end','period_basis','template','audit_status','published_date']) f
                     WHERE to_jsonb(s)->>f IS NOT NULL AND NOT (f = 'audit_status' AND s.audit_status = 'unknown'))
@@ -63,17 +64,14 @@ ALTER TABLE mart.valuation_daily ADD COLUMN IF NOT EXISTS shares_source text;
 ALTER TABLE mart.valuation_daily ADD COLUMN IF NOT EXISTS dividend_sources text[];
 ALTER TABLE mart.valuation_daily ADD COLUMN IF NOT EXISTS value_sources jsonb;
 
--- ---------- 3. Statement loading, resolution and analysis functions ----------
+-- ---------- 3. Statement loading, resolution and analysis ----------
 CREATE OR REPLACE FUNCTION stg.statement_header_fields() RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
   SELECT ARRAY['period_start','period_end','period_basis','template','audit_status','published_date']
 $$;
 
-CREATE OR REPLACE FUNCTION stg.insert_resolved_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
+CREATE OR REPLACE FUNCTION stg.next_statement_version(p_payload jsonb, p_source text) RETURNS smallint
 LANGUAGE plpgsql AS $$
--- Writes a statement with the provenance given in the payload (FDB-ADR-42): field_sources {"<header field>": source},
--- value_sources {"<line_item_id>": source}; missing entries take p_source. Called only by stg.finalize_statement;
--- loaders use stg.insert_statement, which cannot set provenance.
-DECLARE v_id bigint; v_ver smallint;
+DECLARE v_ver smallint;
 BEGIN
   SELECT COALESCE(max(version_no), 0) + 1 INTO v_ver FROM fin.financial_statement
    WHERE issuer_id = (p_payload->>'issuer_id')::bigint AND fiscal_year = (p_payload->>'fiscal_year')::smallint
@@ -83,33 +81,55 @@ BEGIN
    WHERE issuer_id = (p_payload->>'issuer_id')::bigint AND fiscal_year = (p_payload->>'fiscal_year')::smallint
      AND fiscal_period = p_payload->>'fiscal_period' AND scope = p_payload->>'scope' AND source_id = p_source
      AND superseded_at IS NULL;
+  RETURN v_ver;
+END $$;
+
+CREATE OR REPLACE FUNCTION stg.insert_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE v_id bigint; v_ver smallint;
+BEGIN
+  IF p_source = 'manual' THEN RAISE EXCEPTION 'source manual is written only by conflict resolution'; END IF;
+  v_ver := stg.next_statement_version(p_payload, p_source);
   INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_start, period_end, scope, period_basis,
          audit_status, template, source_id, version_no, published_date, batch_id, raw_id, field_source)
   VALUES ((p_payload->>'issuer_id')::bigint, (p_payload->>'fiscal_year')::smallint, p_payload->>'fiscal_period',
           (p_payload->>'period_start')::date, (p_payload->>'period_end')::date, p_payload->>'scope', p_payload->>'period_basis',
           COALESCE(NULLIF(p_payload->>'audit_status', 'unknown'), 'unknown'), p_payload->>'template', p_source, v_ver,
           (p_payload->>'published_date')::date, p_batch, p_raw,
+          (SELECT COALESCE(jsonb_object_agg(f, p_source), '{}') FROM unnest(stg.statement_header_fields()) f
+            WHERE p_payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND p_payload->>f = 'unknown')))
+  RETURNING statement_id INTO v_id;
+  INSERT INTO fin.statement_value (statement_id, line_item_id, value, source_id)
+  SELECT v_id, key::int, value::numeric, p_source FROM jsonb_each_text(p_payload->'values');
+  RETURN v_id;
+END $$;
+
+CREATE OR REPLACE FUNCTION stg.insert_resolved_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE v_id bigint; v_ver smallint;
+BEGIN
+  v_ver := stg.next_statement_version(p_payload, p_source);
+  INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_start, period_end, scope, period_basis,
+         audit_status, template, source_id, version_no, published_date, batch_id, raw_id, field_source, from_restatement)
+  VALUES ((p_payload->>'issuer_id')::bigint, (p_payload->>'fiscal_year')::smallint, p_payload->>'fiscal_period',
+          (p_payload->>'period_start')::date, (p_payload->>'period_end')::date, p_payload->>'scope', p_payload->>'period_basis',
+          COALESCE(NULLIF(p_payload->>'audit_status', 'unknown'), 'unknown'), p_payload->>'template', p_source, v_ver,
+          (p_payload->>'published_date')::date, p_batch, p_raw,
           (SELECT COALESCE(jsonb_object_agg(f, COALESCE(p_payload->'field_sources'->>f, p_source)), '{}')
              FROM unnest(stg.statement_header_fields()) f
-            WHERE p_payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND p_payload->>f = 'unknown')))
+            WHERE p_payload->>f IS NOT NULL AND NOT (f = 'audit_status' AND p_payload->>f = 'unknown')),
+          COALESCE((p_payload->>'from_restatement')::boolean, false))
   RETURNING statement_id INTO v_id;
   INSERT INTO fin.statement_value (statement_id, line_item_id, value, source_id)
   SELECT v_id, key::int, value::numeric, COALESCE(p_payload->'value_sources'->>key, p_source) FROM jsonb_each_text(p_payload->'values');
   RETURN v_id;
 END $$;
 
-CREATE OR REPLACE FUNCTION stg.insert_statement(p_payload jsonb, p_source text, p_batch bigint, p_raw bigint) RETURNS bigint
-LANGUAGE plpgsql AS $$
-BEGIN
-  IF p_source = 'manual' THEN RAISE EXCEPTION 'source manual is written only by conflict resolution'; END IF;
-  RETURN stg.insert_resolved_statement(p_payload - 'field_sources' - 'value_sources', p_source, p_batch, p_raw);
-END $$;
-
 CREATE OR REPLACE FUNCTION stg.statement_payload(p_statement_id bigint) RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object('issuer_id', s.issuer_id, 'fiscal_year', s.fiscal_year, 'fiscal_period', s.fiscal_period,
            'scope', s.scope, 'period_start', s.period_start, 'period_end', s.period_end, 'period_basis', s.period_basis,
            'template', s.template, 'audit_status', NULLIF(s.audit_status, 'unknown'), 'published_date', s.published_date,
-           'field_sources', s.field_source,
+           'field_sources', s.field_source, 'version_no', s.version_no, 'known_at', s.known_at, 'from_restatement', s.from_restatement,
            'values', (SELECT jsonb_object_agg(v.line_item_id::text, v.value) FROM fin.statement_value v WHERE v.statement_id = s.statement_id),
            'value_sources', (SELECT jsonb_object_agg(v.line_item_id::text, v.source_id) FROM fin.statement_value v WHERE v.statement_id = s.statement_id))
   FROM fin.financial_statement s WHERE s.statement_id = p_statement_id
@@ -182,7 +202,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION stg.finalize_statement(p_key jsonb) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE final jsonb := p_key; fsrc jsonb := '{}'; vals jsonb := '{}'; vsrc jsonb := '{}'; f text; v text; src text;
-        k record; one_src text; n_src int; base stg.staging_record;
+        k record; one_src text; n_src int; base stg.staging_record; restated boolean;
 BEGIN
   -- published date: only the record's own source's date, set below (FDB-ADR-44)
   FOREACH f IN ARRAY array_remove(stg.statement_header_fields(), 'published_date') LOOP
@@ -218,9 +238,27 @@ BEGIN
             CASE WHEN k.resolution = 'manual_value' THEN 'manual' ELSE k.chosen_source END);
   END LOOP;
 
+  -- FDB-ADR-44: a record holding values of a restated version (its source already had an earlier version of the
+  -- period) is dated like a later version, by the date findb received it (mart.statement_availability)
+  SELECT bool_or(c.source_id = 'manual' AND COALESCE((c.payload->>'from_restatement')::boolean, false)
+                 OR c.source_id <> 'manual' AND (
+                      COALESCE((c.payload->>'version_no')::int, 1) > 1
+                      OR (c.payload->>'version_no' IS NULL AND (
+                            EXISTS (SELECT 1 FROM fin.financial_statement f
+                                    WHERE f.source_id = c.source_id AND f.issuer_id = (p_key->>'issuer_id')::bigint
+                                      AND f.fiscal_year = (p_key->>'fiscal_year')::smallint
+                                      AND f.fiscal_period = p_key->>'fiscal_period' AND f.scope = p_key->>'scope')
+                            OR EXISTS (SELECT 1 FROM stg.staging_record e
+                                       WHERE e.dataset = 'financial_statement' AND e.source_id = c.source_id
+                                         AND e.record_key = p_key AND e.staging_id < c.staging_id AND e.status = 'promoted')))))
+    INTO restated
+  FROM stg.statement_candidates(p_key) c
+  WHERE c.source_id IN (SELECT value FROM jsonb_each_text(vsrc) UNION SELECT value FROM jsonb_each_text(fsrc));
+
   SELECT count(DISTINCT x), max(x) INTO n_src, one_src
   FROM (SELECT value AS x FROM jsonb_each_text(vsrc) UNION ALL SELECT value FROM jsonb_each_text(fsrc)) u;
-  final := final || jsonb_build_object('values', vals, 'value_sources', vsrc, 'field_sources', fsrc);
+  final := final || jsonb_build_object('values', vals, 'value_sources', vsrc, 'field_sources', fsrc,
+                                       'from_restatement', COALESCE(restated, false));
 
   IF n_src = 1 AND one_src <> 'manual' THEN
     SELECT s.* INTO base FROM stg.staging_record s JOIN stg.statement_candidates(p_key) c USING (staging_id) WHERE c.source_id = one_src;
@@ -246,50 +284,54 @@ DROP FUNCTION IF EXISTS mart.quarter_values_asof(date);
 DROP FUNCTION IF EXISTS mart.statement_asof(date);
 DROP FUNCTION IF EXISTS mart.statement_value_asof(date);
 DROP VIEW IF EXISTS mart.statement_availability;
+DROP FUNCTION IF EXISTS mart.widata_original(bigint, smallint, text, text);
 
 -- ---------- Point-in-time financial statements, per value (FDB-ADR-9, FDB-ADR-42, FDB-ADR-44) ----------
--- WiData's original (first) version of a period: its published date and audit status. Taken from WiData's
--- version 1 in the core, else from the first WiData record staged for the period, so it never changes when
--- WiData restates.
-CREATE OR REPLACE FUNCTION mart.widata_original(p_issuer bigint, p_year smallint, p_period text, p_scope text)
-RETURNS TABLE (published_date date, audit_status text) LANGUAGE sql STABLE AS $$
-  SELECT x.published_date, x.audit_status FROM (
-    SELECT 1 AS ord, f.published_date, f.audit_status
-    FROM fin.financial_statement f
-    WHERE f.source_id = 'widata' AND f.issuer_id = p_issuer AND f.fiscal_year = p_year
-      AND f.fiscal_period = p_period AND f.scope = p_scope AND f.version_no = 1
-    UNION ALL
-    SELECT * FROM (
-      SELECT 2, (r.payload->>'published_date')::date, COALESCE(NULLIF(r.payload->>'audit_status', ''), 'unknown')
-      FROM stg.staging_record r
-      WHERE r.dataset = 'financial_statement' AND r.source_id = 'widata'
-        AND r.record_key = jsonb_build_object('issuer_id', p_issuer, 'fiscal_year', p_year, 'fiscal_period', p_period, 'scope', p_scope)
-      ORDER BY r.staging_id LIMIT 1) st
-  ) x ORDER BY x.ord LIMIT 1
-$$;
+-- WiData's original (first) version of each period: its published date and audit status (FDB-ADR-44). Taken from
+-- WiData's version 1 in the core; when the core has none (for example after a withdrawal to quarantine), from the
+-- first WiData record staged for the period, whatever its status: a rejected record still holds the date WiData
+-- first gave. Never from a later WiData version, so the result does not change when WiData restates.
+CREATE OR REPLACE VIEW mart.widata_original AS
+WITH core AS (
+  SELECT f.issuer_id, f.fiscal_year, f.fiscal_period, f.scope, f.published_date, f.audit_status
+  FROM fin.financial_statement f WHERE f.source_id = 'widata' AND f.version_no = 1),
+staged AS (
+  SELECT DISTINCT ON (r.record_key)
+         (r.record_key->>'issuer_id')::bigint AS issuer_id, (r.record_key->>'fiscal_year')::smallint AS fiscal_year,
+         r.record_key->>'fiscal_period' AS fiscal_period, r.record_key->>'scope' AS scope,
+         (r.payload->>'published_date')::date AS published_date,
+         COALESCE(NULLIF(r.payload->>'audit_status', ''), 'unknown') AS audit_status
+  FROM stg.staging_record r
+  WHERE r.dataset = 'financial_statement' AND r.source_id = 'widata'
+  ORDER BY r.record_key, r.staging_id)
+SELECT * FROM core
+UNION ALL
+SELECT st.* FROM staged st
+WHERE NOT EXISTS (SELECT 1 FROM core c WHERE c.issuer_id = st.issuer_id AND c.fiscal_year = st.fiscal_year
+                    AND c.fiscal_period = st.fiscal_period AND c.scope = st.scope);
 
 -- Date the market knew each statement version (FDB-ADR-44):
 --   * its own published date;
 --   * else, for a source's first version of the period, the published date of WiData's original version;
 --   * else, for a first version, period end + the regulatory deadline (the latest applicable deadline when the
 --     audit status is unknown);
---   * a later version (restatement) without its own published date: the date findb received it (known_at).
+--   * a later version (restatement), or a resolved record holding values of one, without its own published date:
+--     the date findb received it (known_at, as a date in Vietnam time).
 -- An unknown audit status falls back to WiData's original version. available_basis names the rule used;
 -- the *_source columns name the source of each field used (FDB-ADR-42).
 CREATE OR REPLACE VIEW mart.statement_availability AS
 WITH h AS (
   SELECT s.*,
-         COALESCE(s.published_date, wo.published_date) AS published_date_used,
+         COALESCE(s.published_date, CASE WHEN s.version_no = 1 AND NOT s.from_restatement THEN wo.published_date END) AS published_date_used,
          CASE WHEN s.published_date IS NOT NULL THEN COALESCE(s.field_source->>'published_date', s.source_id)
-              WHEN wo.published_date IS NOT NULL THEN 'widata' END AS published_date_source,
-         CASE WHEN s.audit_status <> 'unknown' THEN s.audit_status ELSE COALESCE(au.audit_status, 'unknown') END AS audit_status_used,
+              WHEN s.version_no = 1 AND NOT s.from_restatement AND wo.published_date IS NOT NULL THEN 'widata' END AS published_date_source,
+         CASE WHEN s.audit_status <> 'unknown' THEN s.audit_status ELSE COALESCE(wo.audit_status, 'unknown') END AS audit_status_used,
          CASE WHEN s.audit_status <> 'unknown' THEN COALESCE(s.field_source->>'audit_status', s.source_id)
-              WHEN au.audit_status <> 'unknown' THEN 'widata' END AS audit_status_source
+              WHEN wo.audit_status <> 'unknown' THEN 'widata' END AS audit_status_source
   FROM fin.financial_statement s
-  LEFT JOIN LATERAL mart.widata_original(s.issuer_id, s.fiscal_year, s.fiscal_period, s.scope) wo
-         ON s.published_date IS NULL AND s.version_no = 1 AND s.source_id <> 'widata'
-  LEFT JOIN LATERAL mart.widata_original(s.issuer_id, s.fiscal_year, s.fiscal_period, s.scope) au
-         ON s.audit_status = 'unknown' AND s.source_id <> 'widata'
+  LEFT JOIN mart.widata_original wo
+         ON s.source_id <> 'widata' AND wo.issuer_id = s.issuer_id AND wo.fiscal_year = s.fiscal_year
+        AND wo.fiscal_period = s.fiscal_period AND wo.scope = s.scope
 ),
 d AS (
   SELECT h.*, h.period_end + (
@@ -302,11 +344,11 @@ d AS (
 )
 SELECT d.*,
        CASE WHEN d.published_date IS NOT NULL THEN 'published_date'
-            WHEN d.version_no > 1 THEN 'known_at'
+            WHEN d.version_no > 1 OR d.from_restatement THEN 'known_at'
             WHEN d.published_date_used IS NOT NULL THEN 'widata_original'
             WHEN d.deadline_date IS NOT NULL THEN 'deadline' END AS available_basis,
        CASE WHEN d.published_date IS NOT NULL THEN d.published_date
-            WHEN d.version_no > 1 THEN d.known_at::date
+            WHEN d.version_no > 1 OR d.from_restatement THEN (d.known_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
             ELSE COALESCE(d.published_date_used, d.deadline_date) END AS available_from
 FROM d;
 
@@ -496,11 +538,11 @@ BEGIN
   END LOOP;
 END $$;
 
-GRANT SELECT ON mart.statement_availability TO app_reader;
-GRANT EXECUTE ON FUNCTION mart.widata_original(bigint, smallint, text, text), mart.statement_value_asof(date),
-  mart.statement_asof(date), mart.quarter_values_asof(date), mart.fundamentals_asof(date), mart.valuation_on(date) TO app_reader;
-GRANT EXECUTE ON FUNCTION stg.statement_header_fields(), stg.statement_candidates(jsonb), stg.insert_statement(jsonb, text, bigint, bigint)
-  TO app_loader;
+GRANT SELECT ON mart.widata_original, mart.statement_availability TO app_reader;
+GRANT EXECUTE ON FUNCTION mart.statement_value_asof(date), mart.statement_asof(date), mart.quarter_values_asof(date),
+  mart.fundamentals_asof(date), mart.valuation_on(date) TO app_reader;
+GRANT EXECUTE ON FUNCTION stg.statement_header_fields(), stg.statement_candidates(jsonb), stg.next_statement_version(jsonb, text),
+  stg.insert_statement(jsonb, text, bigint, bigint) TO app_loader;
 REVOKE EXECUTE ON FUNCTION stg.insert_resolved_statement(jsonb, text, bigint, bigint) FROM PUBLIC, app_reader, app_loader;
 GRANT EXECUTE ON FUNCTION stg.insert_resolved_statement(jsonb, text, bigint, bigint) TO app_owner;
 
@@ -520,13 +562,14 @@ COMMENT ON TABLE fin.statement_note_item IS 'Company-specific notes, not standar
 COMMENT ON TABLE mkt.price_eod IS 'Unadjusted end-of-day prices, stored side by side per source';
 COMMENT ON TABLE stg.staging_record IS 'Standardised records awaiting reconciliation (pending) or in quarantine (quarantined)';
 COMMENT ON TABLE gov.source_conflict IS 'Source differences beyond the threshold and how they were resolved';
-COMMENT ON COLUMN fin.financial_statement.published_date IS 'Date the company disclosed the statement, as given by the source; NULL when the source does not give it. The date the market knew is mart.statement_availability.available_from (FDB-ADR-44): this date; else, for a source''s first version of the period, the published date of WiData''s original version, else the regulatory disclosure deadline; for a later version, the date findb received it (known_at)';
+COMMENT ON COLUMN fin.financial_statement.published_date IS 'Date the company disclosed the statement, as given by the source; NULL when the source does not give it. The date the market knew is mart.statement_availability.available_from (FDB-ADR-44): this date; else, for a source''s first version of the period, the published date of WiData''s original version, else the regulatory disclosure deadline; for a later version, or a resolved record holding values of one, the date findb received it (known_at, in Vietnam time)';
 COMMENT ON COLUMN fin.financial_statement.audit_status IS 'Audit status as given by the source; unknown when no source gives it, in which case the latest applicable disclosure deadline is used';
 COMMENT ON COLUMN fin.financial_statement.field_source IS 'Source of each header field (published_date, audit_status, period_basis, template, period_start, period_end); in a resolved record fields can come from different sources';
 COMMENT ON COLUMN mart.valuation_daily.price_source IS 'Source of the price used';
 COMMENT ON COLUMN mart.valuation_daily.shares_source IS 'Source of the share count used';
 COMMENT ON COLUMN mart.valuation_daily.dividend_sources IS 'Sources of the cash dividends in the dividend yield';
 COMMENT ON COLUMN mart.valuation_daily.value_sources IS 'For each statement line item used, the sources of the quarters it was computed from';
+COMMENT ON COLUMN fin.financial_statement.from_restatement IS 'True for a resolved record holding values of a restated version (its source already had an earlier version of the period); it is dated by known_at (FDB-ADR-44)';
 COMMENT ON COLUMN fin.statement_value.source_id IS 'Source of this value; in a resolved record (source manual) each value keeps the source it came from, or manual when entered by hand';
 COMMENT ON COLUMN fin.financial_statement.known_at IS 'Time the system received the figures';
 

@@ -53,6 +53,7 @@ CREATE TABLE fin.financial_statement (
   batch_id       bigint REFERENCES gov.load_batch,
   raw_id         bigint REFERENCES gov.raw_record,
   field_source   jsonb NOT NULL DEFAULT '{}',      -- source of each header field, e.g. {"published_date": "widata"} (FDB-ADR-42)
+  from_restatement boolean NOT NULL DEFAULT false, -- resolved record holding values of a restated version (FDB-ADR-44)
   UNIQUE (issuer_id, fiscal_year, fiscal_period, scope, source_id, version_no),
   CHECK (period_start IS NULL OR period_end > period_start),
   CHECK (published_date IS NULL OR published_date >= period_end),

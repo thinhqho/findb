@@ -27,48 +27,51 @@ CREATE OR REPLACE FUNCTION mart.shares_on(p_instrument bigint, p_date date) RETU
 $$;
 
 -- ---------- Point-in-time financial statements, per value (FDB-ADR-9, FDB-ADR-42, FDB-ADR-44) ----------
--- WiData's original (first) version of a period: its published date and audit status. Taken from WiData's
--- version 1 in the core, else from the first WiData record staged for the period, so it never changes when
--- WiData restates.
-CREATE OR REPLACE FUNCTION mart.widata_original(p_issuer bigint, p_year smallint, p_period text, p_scope text)
-RETURNS TABLE (published_date date, audit_status text) LANGUAGE sql STABLE AS $$
-  SELECT x.published_date, x.audit_status FROM (
-    SELECT 1 AS ord, f.published_date, f.audit_status
-    FROM fin.financial_statement f
-    WHERE f.source_id = 'widata' AND f.issuer_id = p_issuer AND f.fiscal_year = p_year
-      AND f.fiscal_period = p_period AND f.scope = p_scope AND f.version_no = 1
-    UNION ALL
-    SELECT * FROM (
-      SELECT 2, (r.payload->>'published_date')::date, COALESCE(NULLIF(r.payload->>'audit_status', ''), 'unknown')
-      FROM stg.staging_record r
-      WHERE r.dataset = 'financial_statement' AND r.source_id = 'widata'
-        AND r.record_key = jsonb_build_object('issuer_id', p_issuer, 'fiscal_year', p_year, 'fiscal_period', p_period, 'scope', p_scope)
-      ORDER BY r.staging_id LIMIT 1) st
-  ) x ORDER BY x.ord LIMIT 1
-$$;
+-- WiData's original (first) version of each period: its published date and audit status (FDB-ADR-44). Taken from
+-- WiData's version 1 in the core; when the core has none (for example after a withdrawal to quarantine), from the
+-- first WiData record staged for the period, whatever its status: a rejected record still holds the date WiData
+-- first gave. Never from a later WiData version, so the result does not change when WiData restates.
+CREATE OR REPLACE VIEW mart.widata_original AS
+WITH core AS (
+  SELECT f.issuer_id, f.fiscal_year, f.fiscal_period, f.scope, f.published_date, f.audit_status
+  FROM fin.financial_statement f WHERE f.source_id = 'widata' AND f.version_no = 1),
+staged AS (
+  SELECT DISTINCT ON (r.record_key)
+         (r.record_key->>'issuer_id')::bigint AS issuer_id, (r.record_key->>'fiscal_year')::smallint AS fiscal_year,
+         r.record_key->>'fiscal_period' AS fiscal_period, r.record_key->>'scope' AS scope,
+         (r.payload->>'published_date')::date AS published_date,
+         COALESCE(NULLIF(r.payload->>'audit_status', ''), 'unknown') AS audit_status
+  FROM stg.staging_record r
+  WHERE r.dataset = 'financial_statement' AND r.source_id = 'widata'
+  ORDER BY r.record_key, r.staging_id)
+SELECT * FROM core
+UNION ALL
+SELECT st.* FROM staged st
+WHERE NOT EXISTS (SELECT 1 FROM core c WHERE c.issuer_id = st.issuer_id AND c.fiscal_year = st.fiscal_year
+                    AND c.fiscal_period = st.fiscal_period AND c.scope = st.scope);
 
 -- Date the market knew each statement version (FDB-ADR-44):
 --   * its own published date;
 --   * else, for a source's first version of the period, the published date of WiData's original version;
 --   * else, for a first version, period end + the regulatory deadline (the latest applicable deadline when the
 --     audit status is unknown);
---   * a later version (restatement) without its own published date: the date findb received it (known_at).
+--   * a later version (restatement), or a resolved record holding values of one, without its own published date:
+--     the date findb received it (known_at, as a date in Vietnam time).
 -- An unknown audit status falls back to WiData's original version. available_basis names the rule used;
 -- the *_source columns name the source of each field used (FDB-ADR-42).
 CREATE OR REPLACE VIEW mart.statement_availability AS
 WITH h AS (
   SELECT s.*,
-         COALESCE(s.published_date, wo.published_date) AS published_date_used,
+         COALESCE(s.published_date, CASE WHEN s.version_no = 1 AND NOT s.from_restatement THEN wo.published_date END) AS published_date_used,
          CASE WHEN s.published_date IS NOT NULL THEN COALESCE(s.field_source->>'published_date', s.source_id)
-              WHEN wo.published_date IS NOT NULL THEN 'widata' END AS published_date_source,
-         CASE WHEN s.audit_status <> 'unknown' THEN s.audit_status ELSE COALESCE(au.audit_status, 'unknown') END AS audit_status_used,
+              WHEN s.version_no = 1 AND NOT s.from_restatement AND wo.published_date IS NOT NULL THEN 'widata' END AS published_date_source,
+         CASE WHEN s.audit_status <> 'unknown' THEN s.audit_status ELSE COALESCE(wo.audit_status, 'unknown') END AS audit_status_used,
          CASE WHEN s.audit_status <> 'unknown' THEN COALESCE(s.field_source->>'audit_status', s.source_id)
-              WHEN au.audit_status <> 'unknown' THEN 'widata' END AS audit_status_source
+              WHEN wo.audit_status <> 'unknown' THEN 'widata' END AS audit_status_source
   FROM fin.financial_statement s
-  LEFT JOIN LATERAL mart.widata_original(s.issuer_id, s.fiscal_year, s.fiscal_period, s.scope) wo
-         ON s.published_date IS NULL AND s.version_no = 1 AND s.source_id <> 'widata'
-  LEFT JOIN LATERAL mart.widata_original(s.issuer_id, s.fiscal_year, s.fiscal_period, s.scope) au
-         ON s.audit_status = 'unknown' AND s.source_id <> 'widata'
+  LEFT JOIN mart.widata_original wo
+         ON s.source_id <> 'widata' AND wo.issuer_id = s.issuer_id AND wo.fiscal_year = s.fiscal_year
+        AND wo.fiscal_period = s.fiscal_period AND wo.scope = s.scope
 ),
 d AS (
   SELECT h.*, h.period_end + (
@@ -81,11 +84,11 @@ d AS (
 )
 SELECT d.*,
        CASE WHEN d.published_date IS NOT NULL THEN 'published_date'
-            WHEN d.version_no > 1 THEN 'known_at'
+            WHEN d.version_no > 1 OR d.from_restatement THEN 'known_at'
             WHEN d.published_date_used IS NOT NULL THEN 'widata_original'
             WHEN d.deadline_date IS NOT NULL THEN 'deadline' END AS available_basis,
        CASE WHEN d.published_date IS NOT NULL THEN d.published_date
-            WHEN d.version_no > 1 THEN d.known_at::date
+            WHEN d.version_no > 1 OR d.from_restatement THEN (d.known_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
             ELSE COALESCE(d.published_date_used, d.deadline_date) END AS available_from
 FROM d;
 

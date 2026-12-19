@@ -247,6 +247,65 @@ SELECT t.ok('Mixed bases: Q2 = 25 - 10 from FinLens and WiData; Q3 = 12; Q4 = 50
    FROM mart.quarter_values_asof('2026-12-01') WHERE issuer_id = 2 AND fiscal_year = 2025)
   = '1=10:widata 2=15:finlens+widata 3=12:widata 4=13:finlens+widata');
 
+-- Restatement in a resolved record (FDB-ADR-44): issuer 4, FY2024. FinLens v1 and WiData v1 match; a restated FinLens
+-- v2 conflicts; resolved with a manual value. Before findb received v2, analysis keeps the original figures.
+CREATE FUNCTION t.stg4(p_src text, p_pub date, p_audit text, p_npat numeric) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO stg.staging_record (source_id, dataset, record_key, payload)
+  SELECT p_src, 'financial_statement', '{"issuer_id":4,"fiscal_year":2024,"fiscal_period":"FY","scope":"consolidated"}',
+         jsonb_build_object('issuer_id', 4, 'fiscal_year', 2024, 'fiscal_period', 'FY', 'scope', 'consolidated',
+           'period_end', '2024-12-31', 'period_basis', 'discrete', 'template', 'corporate', 'published_date', p_pub, 'audit_status', p_audit,
+           'values', jsonb_build_object((SELECT line_item_id FROM fin.line_item WHERE code = 'IS.NPAT_PARENT')::text, p_npat * 1e9)) $$;
+SELECT t.stg4('widata', '2025-03-20', 'audited', 500), t.stg4('finlens', NULL, NULL, 500) \g /dev/null
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT t.stg4('finlens', NULL, NULL, 520) \g /dev/null
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE record_key->>'issuer_id' = '4' AND status = 'open'),
+       'manual_value', NULL, 520e9, 'Theo BCTC kiểm toán điều chỉnh', 'https://example.com/sno-fy2024-restated.pdf') \g /dev/null
+SELECT t.ok('Resolved record from a restated FinLens version: marked, dated by the date findb received it',
+  (SELECT from_restatement AND a.available_basis = 'known_at' AND a.available_from = (now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+   FROM mart.statement_availability a WHERE issuer_id = 4 AND fiscal_year = 2024 AND source_id = 'manual'));
+SELECT t.ok('Before the restatement was received analysis uses the original FinLens figure (500); afterwards the resolved 520',
+  (SELECT trunc(value / 1e9) || ':' || source_id FROM mart.statement_value_asof('2025-06-01') WHERE issuer_id = 4 AND fiscal_year = 2024) = '500:finlens'
+  AND (SELECT trunc(value / 1e9) || ':' || source_id FROM mart.statement_value_asof((now() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date + 1)
+       WHERE issuer_id = 4 AND fiscal_year = 2024) = '520:manual');
+
+-- Database roles (sql/09_roles.sql): load as app_loader, resolve as app_owner, read as app_reader
+GRANT USAGE ON SCHEMA t TO app_loader, app_owner, app_reader;
+GRANT INSERT ON t.result TO app_loader, app_owner, app_reader;
+GRANT USAGE ON SEQUENCE t.result_n_seq TO app_loader, app_owner, app_reader;
+SET ROLE app_loader;
+INSERT INTO stg.staging_record (source_id, dataset, record_key, payload)
+SELECT src, 'financial_statement', '{"issuer_id":2,"fiscal_year":2023,"fiscal_period":"FY","scope":"consolidated"}',
+       jsonb_build_object('issuer_id', 2, 'fiscal_year', 2023, 'fiscal_period', 'FY', 'scope', 'consolidated', 'period_end', '2023-12-31',
+         'period_basis', 'discrete', 'template', 'corporate', 'published_date', pub, 'audit_status', aud,
+         'values', jsonb_build_object((SELECT line_item_id FROM fin.line_item WHERE code = 'IS.REVENUE')::text, v * 1e9,
+                                      (SELECT line_item_id FROM fin.line_item WHERE code = 'BS.TOTAL_ASSETS')::text, 900e9))
+FROM (VALUES ('widata', '2024-03-25'::date, 'audited', 100), ('finlens', NULL, NULL, 130)) x(src, pub, aud, v);
+INSERT INTO stg.staging_record (source_id, dataset, record_key, payload) VALUES
+  ('widata',  'price_eod', '{"instrument_id":2,"trade_date":"2026-11-30"}', '{"close":10000,"volume":1000}'),
+  ('finlens', 'price_eod', '{"instrument_id":2,"trade_date":"2026-11-30"}', '{"close":10002,"volume":1000}');
+SELECT * FROM stg.promote('price_eod') \g /dev/null
+SELECT * FROM stg.promote_statements() \g /dev/null
+SELECT t.ok('app_loader: statements promoted and compared (one conflict on revenue), prices promoted',
+  (SELECT count(*) FROM gov.source_conflict WHERE record_key->>'issuer_id' = '2' AND status = 'open') = 1
+  AND (SELECT count(*) FROM mkt.price_eod WHERE instrument_id = 2 AND trade_date = '2026-11-30') = 2);
+SELECT t.rejects('app_loader cannot write resolved provenance',
+  $$SELECT stg.insert_resolved_statement('{"issuer_id":2,"fiscal_year":2022,"fiscal_period":"FY","scope":"separate","period_end":"2022-12-31","period_basis":"discrete","template":"corporate","values":{}}', 'manual', NULL, NULL)$$);
+SELECT t.rejects('app_loader cannot resolve a conflict',
+  $$SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE record_key->>'issuer_id' = '2' AND status = 'open'),
+      'manual_value', NULL, 120e9, 'x', 'https://example.com/x')$$);
+SET ROLE app_owner;
+SELECT gov.resolve_conflict((SELECT conflict_id FROM gov.source_conflict WHERE record_key->>'issuer_id' = '2' AND status = 'open'),
+       'manual_value', NULL, 120e9, 'Theo BCTC kiểm toán', 'https://example.com/abc-fy2023.pdf') \g /dev/null
+SELECT t.ok('app_owner: conflict resolved, record written with provenance',
+  (SELECT string_agg(li.code || ':' || v.source_id, ' ' ORDER BY li.code) FROM fin.financial_statement s JOIN fin.statement_value v USING (statement_id)
+   JOIN fin.line_item li USING (line_item_id) WHERE s.issuer_id = 2 AND s.fiscal_year = 2023 AND s.source_id = 'manual')
+  = 'BS.TOTAL_ASSETS:finlens IS.REVENUE:manual');
+SET ROLE app_reader;
+SELECT t.ok('app_reader: point-in-time and valuation functions readable',
+  (SELECT count(*) FROM mart.statement_value_asof('2026-12-01')) > 0 AND (SELECT count(*) FROM mart.valuation_on('2026-12-07')) > 0);
+RESET ROLE;
+
 -- ===================== 4. Giá, sự kiện, định giá =====================
 INSERT INTO mkt.shares_outstanding (instrument_id, effective_date, source_id, outstanding_shares) VALUES
   (1, '2024-01-01', 'widata', 6396250000), (1, '2026-06-20', 'widata', 7035875000);
@@ -332,6 +391,33 @@ SELECT t.ok('Audit status from no source: stored as unknown, no field source',
 SELECT t.ok('Audit status unknown, no WiData version: latest applicable deadline (TT96 reviewed quarter, 30/9 + 45 = 14/11/2026)',
   (SELECT available_from = '2026-11-14' AND available_basis = 'deadline' FROM mart.statement_availability WHERE issuer_id = 2 AND fiscal_year = 2026));
 SELECT t.ok('Mã MIC HOSE = XSTC, UPCoM = XHNX', (SELECT mic FROM ref.exchange WHERE exchange_code='HOSE') = 'XSTC' AND (SELECT mic FROM ref.exchange WHERE exchange_code='UPCOM') = 'XHNX');
+
+-- ===================== 8. Performance: availability dates at scale =====================
+-- 6,000 periods: 4,000 with WiData version 1 in the core and a FinLens version 1; 2,000 with WiData only in staging
+-- (rejected) and a FinLens version 1. 10,000 statements, one value each.
+INSERT INTO ref.organization (organization_id, legal_name, short_name, org_type) OVERRIDING SYSTEM VALUE
+SELECT 100000 + i, 'Perf ' || i, 'P' || i, 'corporate' FROM generate_series(1, 6000) i;
+INSERT INTO fin.financial_statement (issuer_id, fiscal_year, fiscal_period, period_end, scope, period_basis, audit_status, template, source_id, published_date)
+SELECT 100000 + i, 2025, 'Q1', date '2025-03-31', 'consolidated', 'discrete', 'unaudited', 'corporate', 'widata', date '2025-04-20' FROM generate_series(1, 4000) i
+UNION ALL
+SELECT 100000 + i, 2025, 'Q1', date '2025-03-31', 'consolidated', 'discrete', 'unknown', 'corporate', 'finlens', NULL::date FROM generate_series(1, 6000) i;
+INSERT INTO fin.statement_value (statement_id, line_item_id, value, source_id)
+SELECT s.statement_id, (SELECT line_item_id FROM fin.line_item WHERE code = 'IS.REVENUE'), 1e9, s.source_id
+FROM fin.financial_statement s WHERE s.issuer_id > 100000;
+INSERT INTO stg.staging_record (source_id, dataset, record_key, payload, status)
+SELECT 'widata', 'financial_statement', jsonb_build_object('issuer_id', 100000 + i, 'fiscal_year', 2025, 'fiscal_period', 'Q1', 'scope', 'consolidated'),
+       jsonb_build_object('published_date', '2025-04-22', 'audit_status', 'unaudited', 'values', '{}'::jsonb), 'rejected'
+FROM generate_series(1, 6000) i;
+ANALYZE fin.financial_statement; ANALYZE fin.statement_value; ANALYZE stg.staging_record;
+CREATE TEMP TABLE perf AS SELECT clock_timestamp() AS t0;
+CREATE TEMP TABLE perf_n AS SELECT count(*) AS n, count(*) FILTER (WHERE available_basis = 'widata_original' AND available_from = '2025-04-22') AS staged
+FROM mart.statement_availability WHERE issuer_id > 100000;
+SELECT t.ok('10,000 statements: availability dates (WiData original from core or staging) in under 3 seconds',
+  (SELECT n = 10000 AND staged = 2000 FROM perf_n) AND clock_timestamp() - (SELECT t0 FROM perf) < interval '3 seconds');
+UPDATE perf SET t0 = clock_timestamp();
+CREATE TEMP TABLE perf_v AS SELECT count(*) AS n FROM mart.statement_value_asof('2026-12-01') WHERE issuer_id > 100000;
+SELECT t.ok('10,000 statements: per-value point-in-time read in under 3 seconds',
+  (SELECT n = 6000 FROM perf_v) AND clock_timestamp() - (SELECT t0 FROM perf) < interval '3 seconds');
 
 SELECT format('%s %2s. %s%s', CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END, n, name, CASE WHEN ok THEN '' ELSE ' — ' || detail END) FROM t.result ORDER BY n;
 SELECT format('TỔNG: %s/%s đạt', count(*) FILTER (WHERE ok), count(*)) FROM t.result;

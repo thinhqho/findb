@@ -1,4 +1,5 @@
-# sha256 of https://truststore.pki.rds.amazonaws.com/ap-southeast-1/ap-southeast-1-bundle.pem.
-# When a line below holds a hash, install_finlens_runtime.sh refuses any other bundle. Empty until
-# the first install prints the hash (or it is computed in CloudShell with: curl -fsS <url> | sha256sum);
-# AWS changes the file when it adds or retires CAs, so update the pin then.
+# sha256 of https://truststore.pki.rds.amazonaws.com/ap-southeast-1/ap-southeast-1-bundle.pem
+# (3 certificates: Amazon RDS ap-southeast-1 Root CA RSA4096 G1, RSA2048 G1, ECC384 G1; fetched 2026-12-19).
+# install_finlens_runtime.sh refuses any other bundle. AWS changes the file when it adds or retires
+# CAs; then recompute in CloudShell (curl -fsS <url> | sha256sum) and update this pin.
+3c696020a3b7c6721085d182211c28024ab01873ade35dcc7eeebb89c20ee979
